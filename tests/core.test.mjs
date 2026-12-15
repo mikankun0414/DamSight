@@ -30,14 +30,31 @@ for (const [Hd, ratio] of [[10, 0.5], [6, 0.67], [15, 0.5]]) {
   });
 }
 
-test('堤体積が理論値と合う', () => {
+test('堤体積が理論値と合う (袖なし)', () => {
   const Hd = 10, b = 3, n = 0.5 * (0.5 + 0.2);
-  const r = evalDam(ctx, dam, { height: Hd, crestWidth: b, upSlope: 0.5, downSlope: 0.2 });
+  const r = evalDam(ctx, dam, { height: Hd, crestWidth: b, upSlope: 0.5, downSlope: 0.2, notchDepth: 0 });
   const Vth = 2 * (b * Hd * Hd / (2 * K) + n * Hd ** 3 / (3 * K));
   const err = Math.abs(r.Vdam - Vth) / Vth;
   console.log(`  Vdam=${r.Vdam.toFixed(0)} 理論=${Vth.toFixed(0)} 堤長=${r.crestLength.toFixed(1)}`);
   assert.ok(err < 0.03, `誤差 ${(err * 100).toFixed(1)}%`);
   assert.ok(Math.abs(r.crestLength - 2 * Hd / K) < 1.5);
+});
+
+test('堤体積: 水通しの外の袖 (天端 + 深さ D) も含めて積分する', () => {
+  const Hd = 10, b = 3, n = 0.5 * (0.5 + 0.2), Bn = 10, D = 2;
+  // 片側: 0〜Bn/2 は高さ Hd、その外は地面が Hd + D に届くまで高さ Hd + D
+  const F = (T, s0, s1) => { const g = (s) => -b * (T - K * s) ** 2 / (2 * K) - n * (T - K * s) ** 3 / (3 * K); return g(s1) - g(s0); };
+  const Vth = 2 * (F(Hd, 0, Bn / 2) + F(Hd + D, Bn / 2, (Hd + D) / K));
+  const r = evalDam(ctx, dam, { height: Hd, crestWidth: b, upSlope: 0.5, downSlope: 0.2, notchWidth: Bn, notchDepth: D });
+  const err = Math.abs(r.Vdam - Vth) / Vth;
+  console.log(`  袖あり Vdam=${r.Vdam.toFixed(0)} 理論=${Vth.toFixed(0)} 堤長(袖の端まで)=${r.damLength.toFixed(1)}`);
+  assert.ok(err < 0.03, `誤差 ${(err * 100).toFixed(1)}%`);
+  assert.ok(Math.abs(r.damLength - 2 * (Hd + D) / K) < 1.5);
+  assert.ok(Math.abs(r.crestLength - 2 * Hd / K) < 1.5, '堆砂に使う堤長は水通し天端の高さで決める');
+  // 袖は堆砂の量を変えない (計画堆砂面は水通し天端から引く)
+  const r0 = evalDam(ctx, dam, { height: Hd, damType: 'open', notchDepth: 0 });
+  const r1 = evalDam(ctx, dam, { height: Hd, damType: 'open', notchWidth: Bn, notchDepth: D });
+  assert.ok(Math.abs(r0.Vtrap - r1.Vtrap) < 1e-6 * r0.Vtrap + 1);
 });
 
 test('探索が全地点を評価し、上位を返す', async () => {

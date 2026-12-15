@@ -52,6 +52,40 @@ with sync_playwright() as p:
     pg.select_option('#pType', 'closed'); time.sleep(0.5)
     print('closed', pg.evaluate('''() => { const r = window.DamSight.S.active.result; return {V: r.Vtrap, cap: r.capture, normal: r.Vnormal, warn: document.getElementById('rWarn').innerText}; }'''))
     pg.screenshot(path=f'{out}/ui_6_closed40.png')
+    # 不透過型のたまる様子: 前半は ふだんの土砂 (灰色) が河床から、後半は土石流 (だいだい色)
+    st = pg.evaluate('''async () => { const D = window.DamSight, d = D.S.active, e = document.getElementById('prog');
+      const frame = () => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      const at = async (v) => { e.value = v; e.dispatchEvent(new Event('input')); await frame(); return { normal: !!d.normal, fill: !!d.fill, txt: document.getElementById('progHelp').textContent }; };
+      const early = await at(10), late = await at(90); return { early, late }; }''')
+    print('stages', st)
+    assert st['early']['normal'] and not st['early']['fill'] and 'ふだん' in st['early']['txt']
+    assert st['late']['normal'] and st['late']['fill']
+    # 型式 4 種類と部分透過型の透過部の高さ、水通し: 堤体の見た目と体積
+    ty = pg.evaluate('''async () => { const D = window.DamSight, sel = document.getElementById('pType'), out = {};
+      const frame = () => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      for (const v of ['closed', 'partial', 'open', 'slit']) { sel.value = v; sel.dispatchEvent(new Event('change')); await frame();
+        const d = D.S.active; out[v] = { type: d.result.damType, V: Math.round(d.result.Vtrap), meshes: d.body.children.length, Vdam: Math.round(d.result.Vdam) }; }
+      sel.value = 'closed'; sel.dispatchEvent(new Event('change')); await frame();
+      const nd = document.getElementById('pNd'); const v0 = D.S.active.result.Vdam;
+      nd.value = 0; nd.dispatchEvent(new Event('input')); await frame(); const v1 = D.S.active.result.Vdam;
+      nd.value = 2; nd.dispatchEvent(new Event('input')); await frame();
+      return { types: out, wingVdam: v0, noWingVdam: v1 }; }''')
+    print('types', ty)
+    T = ty['types']
+    assert T['partial']['type'] == 'partial' and T['slit']['type'] == 'open' and T['open']['meshes'] == 2
+    assert T['closed']['V'] <= T['partial']['V'] <= T['open']['V']
+    assert ty['wingVdam'] > ty['noWingVdam']
+    # 残した堰堤もまとめて計算: 上流の堰堤でとめた分が下流に来る量から引かれる
+    pl = pg.evaluate('''() => { const D = window.DamSight, S = D.S, c = S.ctx;
+      const cb = document.getElementById('planOn'); cb.checked = true; cb.dispatchEvent(new Event('change'));
+      const r = S.dams.map(d => ({ idx: d.idx, inflow: d.flow.inflow, up: d.flow.upCaptured, out: d.out.error ? 0 : d.out.V, down: d.flow.down }));
+      const box = document.getElementById('planBox'); const txt = box.innerText;
+      cb.checked = false; cb.dispatchEvent(new Event('change'));
+      return { r, txt, shown: !box.hidden, plan: S.plan }; }''')
+    print('plan', pl['txt'].replace('\n', ' / '))
+    for d in pl['r']:
+        assert abs(d['inflow'] - max(0, d['out'] - d['up'])) < 1e-6
+    assert pl['plan'] is None and '計画全体' in pl['txt']
     # おかしな入力: 計算を止め、CSV を押せなくする
     pg.evaluate("document.querySelectorAll('details').forEach(d => d.open = true)")
     pg.fill('#oRain', '-5'); time.sleep(0.3)

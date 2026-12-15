@@ -23,7 +23,8 @@
         <span><input id="pH" type="range" min="2" max="30" step="0.5" value="10"> <b id="pHV"></b></span>
       </label>
       <label class="row">型式
-        <select id="pType"><option value="closed">不透過型 (コンクリート)</option><option value="partial">部分透過型</option><option value="open">透過型 (スリット)</option></select></label>
+        <select id="pType"><option value="closed">不透過型 (コンクリート)</option><option value="partial">部分透過型 (上がスリット)</option><option value="open">透過型 (鋼製の格子)</option><option value="slit">透過型 (コンクリートスリット)</option></select></label>
+      <label class="row" id="pPermRow"><span>透過部の高さ (m) <i class="q" data-h="部分透過型の、上のすき間 (スリット) の部分の高さ。ふだんの土砂はその下端 (天端 − この高さ) までたまり、その上〜計画堆砂面がためられる量 (指針 図-13)。">?</i></span><input id="pPerm" type="number" min="0.5" max="30" step="0.5" value="5"></label>
       <label class="row check" id="pRemRow"><span><input id="pRem" type="checkbox"> 除石する前提 <i class="q" data-h="除石 (たまった土砂の取り除き) で、ふだんたまる分の空きも確保する場合 (指針 p.47)。">?</i></span></label>
     </section>
 
@@ -34,16 +35,18 @@
       <div id="resultBody" hidden>
         <div class="big">
           <div><span id="rVLabel">ためられる量</span><b id="rV"></b></div>
-          <div class="out"><span>上流から来る量 <i class="q" data-h="計画流出土砂量。1回の土石流で上流から出てくる土砂の量 (指針の式で概算)。条件は下の「流出土砂量の条件」。">?</i></span><b id="rOut"></b></div>
+          <div class="out"><span>上流から来る量 <i class="q" data-h="計画流出土砂量。1回の土石流で上流から出てくる土砂の量 (指針の式で概算)。条件は下の「流出土砂量の条件」。まとめて計算するときは、上流の堰堤でとめる分を引いた量。">?</i></span><b id="rOut"></b></div>
+          <div class="note" id="rOutNote" hidden></div>
           <div class="out"><span>下流へ出る量</span><b id="rPass"></b></div>
         </div>
         <div class="fillbar"><div id="fillBar"></div><span id="fillTxt"></span></div>
         <label class="row">たまる様子 (3D)
           <span><input id="prog" type="range" min="0" max="100" step="1" value="100"> <b id="progV"></b> <button id="bPlay">▶</button></span>
         </label>
+        <div class="help" id="progHelp"></div>
         <div id="rWarn" class="errbox" hidden></div>
         <div class="kv2">
-          <div><span>堤体積 (概算)</span><b id="rVd"></b></div>
+          <div><span>堤体積 (概算) <i class="q" data-h="台形の断面を堤軸に沿って足した体積。水通しの両側の袖も含みます。透過型・部分透過型も、すき間を埋めた形で数えた目安です。">?</i></span><b id="rVd"></b></div>
           <div><span>効率 (ためる量÷堤体積) <i class="q" data-h="同じコンクリート量でどれだけためられるか。大きいほど効率のよい場所。">?</i></span><b id="rE"></b></div>
           <div><span>そのうち実際にたまる量</span><b id="rCap"></b></div>
         </div>
@@ -67,9 +70,11 @@
     </section>
 
     <section>
-      <h2>比較</h2>
+      <h2>比較・計画</h2>
       <table id="cmp" class="cmp"><thead><tr><th>#</th><th>型式</th><th>H m</th><th>ためる m³</th><th>堤体 m³</th><th>効率</th><th>来る m³</th></tr></thead><tbody></tbody></table>
       <div class="note">* = 編集中。⚠ = データの端で切れている・谷が閉じていない。</div>
+      <label class="row check"><span><input id="planOn" type="checkbox"> 残した堰堤もまとめて 1 つの計画として計算 <i class="q" data-h="同じ渓流に何基も置くときに使います。上流の堰堤でとめた土砂は下流の堰堤に来ません。下流の堰堤の堆砂は、上流の堰堤の堤体で止まります。">?</i></span></label>
+      <div id="planBox" class="plan" hidden></div>
       <div class="btns"><button id="bCsv">CSV で保存</button></div>
     </section>
 
@@ -97,6 +102,8 @@
         <label class="row" id="pNormRow"><span>平常時堆砂勾配 ×現渓床 <i class="q" data-h="不透過型で、ふだんからたまっている土砂の表面の傾き。現渓床の 1/2 以下 (p.40)。この上〜計画の面の間がためられる量。">?</i></span><input id="pNorm" type="number" min="0" max="0.5" step="0.05" value="0.5"></label>
         <span id="pNormHelp"></span>
         <label class="row">勾配を測る区間 (上流 m)<input id="pWin" type="number" min="20" max="500" step="10" value="200"></label>
+        <label class="row"><span>水通し幅 (m) <i class="q" data-h="天端の中央の、水を流す低い部分の幅。堰堤の地点 (渓流) を中心に取ります。">?</i></span><input id="pNw" type="number" min="0" max="200" step="1" value="10"></label>
+        <label class="row"><span>水通しの深さ (m) <i class="q" data-h="両側の袖が水通しの天端より高い分。0 にすると袖なし (天端は全部同じ高さ)。ためられる量は水通しの天端から計算します。">?</i></span><input id="pNd" type="number" min="0" max="20" step="0.5" value="2"></label>
         <label class="row">天端幅 (m)<input id="pB" type="number" min="1" max="10" step="0.5" value="3"></label>
         <label class="row">上流のり 1:<input id="pUp" type="number" min="0" max="2" step="0.05" value="0.5"></label>
         <label class="row">下流のり 1:<input id="pDn" type="number" min="0" max="2" step="0.05" value="0.2"></label>

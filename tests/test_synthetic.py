@@ -13,10 +13,19 @@ def test_core_js(tmp_path):
     assert p.returncode == 0
 
 
-def test_regress_js():
+def run_js(name):
     here = os.path.dirname(__file__)
-    p = subprocess.run(['node', '--test', os.path.join(here, 'regress.test.mjs')],
+    p = subprocess.run(['node', '--test', os.path.join(here, name)],
                        capture_output=True, text=True, encoding='utf-8', errors='replace')
     sys.stdout.reconfigure(errors='replace'); sys.stderr.reconfigure(errors='replace')
     print(p.stdout); print(p.stderr, file=sys.stderr)
     assert p.returncode == 0
+
+
+def test_regress_js():
+    run_js('regress.test.mjs')
+
+
+def test_variety_js():
+    """堰堤の種類・水通し (袖)・同じ計画の複数の堰堤"""
+    run_js('variety.test.mjs')

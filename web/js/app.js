@@ -5,14 +5,23 @@ import {
   makeContext, setChannelThreshold, evalDam, snapToChannel, channelProfile, mainDonor,
   scanChannel, pickBest, usableResult, catchmentSources, flowPathTo, SOURCE_CLASSES, sectionName,
   outflowVolume, fillTable, fillParam, fillSurface, validateDamParams, validateOutflow,
-  DEFAULTS, OUTFLOW_DEFAULTS,
+  damWall, routePlan, sampleZ, DEFAULTS, OUTFLOW_DEFAULTS,
 } from './core.js';
 
 const $ = (id) => document.getElementById(id);
 const fmt = (v, d = 0) => v.toLocaleString('ja-JP', { maximumFractionDigits: d, minimumFractionDigits: d });
 const fmtV = (v) => (!Number.isFinite(v) ? '—' : v >= 1e5 ? fmt(v / 1e4, 1) + ' 万m³' : fmt(v) + ' m³');
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const TYPE_NAME = { closed: '不透過型', partial: '部分透過型', open: '透過型' };
+// 型式の選び方 (画面の選択肢) ↔ 計算の型式と見た目
+const TYPE_OPTS = {
+  closed: { damType: 'closed', look: 'solid', name: '不透過型', short: '不透過' },
+  partial: { damType: 'partial', look: 'slit', name: '部分透過型', short: '部分透過' },
+  open: { damType: 'open', look: 'steel', name: '透過型 (鋼製)', short: '透過 鋼製' },
+  slit: { damType: 'open', look: 'slit', name: '透過型 (スリット)', short: '透過 スリット' },
+};
+const typeKey = (p) => (p.damType === 'open' ? (p.look === 'slit' ? 'slit' : 'open') : p.damType);
+const typeName = (p) => TYPE_OPTS[typeKey(p)].name;
+const P1 = 0.35; // たまる様子のスライダーのうち「ふだんの土砂」に使う割合 (不透過型・部分透過型で除石なし)
 
 const LAYERS = {
   ortho: { label: '航空写真', file: 'ortho.jpg' },
@@ -32,6 +41,7 @@ const S = {
   dams: [], active: null, nextId: 1,
   scan: null, best: [], scanGen: 0, scanning: false,
   formErrors: [],
+  series: false, plan: null, // 残した堰堤もまとめて 1 つの計画として計算するか
 };
 
 // ------------------------------------------------------------------ 3D 基本
@@ -111,12 +121,35 @@ async function loadDataset(name) {
   resize();
 }
 
+// 地形は大きいと間引いて表示する (2 m → 4 m)。堰堤のまわりだけは元の細かさの地形 (パッチ) を重ね、
+// 間引いた地形はそこに穴をあける (シェーダーで描かない)。堆砂・堤体と地面の高さがずれて浮いて見えないように。
+const MAX_HOLES = 16;
+const holeRects = Array.from({ length: MAX_HOLES }, () => new THREE.Vector4(0, 0, -1, -1));
+function withHoles(mat) {
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uHoles = { value: holeRects };
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vHoleXZ;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvHoleXZ = position.xz;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>\nvarying vec2 vHoleXZ;\nuniform vec4 uHoles[${MAX_HOLES}];`)
+      .replace('void main() {', `void main() {\n  for (int k = 0; k < ${MAX_HOLES}; k++) { vec4 h = uHoles[k]; if (vHoleXZ.x > h.x && vHoleXZ.x < h.z && vHoleXZ.y > h.y && vHoleXZ.y < h.w) discard; }`);
+  };
+  mat.customProgramCacheKey = () => 'holes';
+  return mat;
+}
+const overlayMat = (map) => new THREE.MeshBasicMaterial({
+  map, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4,
+});
+let patches = [], patchMat = null, patchOverMat = null;
+
 function buildTerrain() {
-  if (terrain) { world.remove(terrain); terrain.geometry.dispose(); }
+  if (terrain) { world.remove(terrain); terrain.geometry.dispose(); terrain.material.dispose(); }
   const { W, H, cell } = S.ctx;
   const z = S.zd;
   const step = W * H > 1.5e6 ? 2 : 1; // 表示用に間引く (計算は元の解像度)
   const nx = Math.floor((W - 1) / step) + 1, ny = Math.floor((H - 1) / step) + 1;
+  S.tg = { step, nx, ny };
   const pos = new Float32Array(nx * ny * 3), uv = new Float32Array(nx * ny * 2);
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
@@ -139,23 +172,125 @@ function buildTerrain() {
   g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   g.setIndex(new THREE.BufferAttribute(idx, 1));
   g.computeVertexNormals();
-  terrain = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ map: S.textures[S.layer] }));
+  terrain = new THREE.Mesh(g, withHoles(new THREE.MeshLambertMaterial({ map: S.textures[S.layer] })));
   world.add(terrain);
   // 土砂の出どころ用の重ね表示 (同じ形状に半透明の色を貼る)
-  if (srcOverlay) { world.remove(srcOverlay); srcTex.dispose(); }
+  if (srcOverlay) { world.remove(srcOverlay); srcOverlay.material.dispose(); srcTex.dispose(); }
   srcTex = new THREE.DataTexture(new Uint8Array(W * H * 4), W, H, THREE.RGBAFormat);
   srcTex.colorSpace = THREE.SRGBColorSpace;
-  srcOverlay = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
-    map: srcTex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4,
-  }));
+  srcOverlay = new THREE.Mesh(g, withHoles(overlayMat(srcTex)));
   srcOverlay.visible = false; srcKey = '';
   world.add(srcOverlay);
+  // 細かい地形のパッチ用 (穴をあけない材質)
+  if (patchMat) { patchMat.dispose(); patchOverMat.dispose(); }
+  patchMat = new THREE.MeshLambertMaterial({ map: S.textures[S.layer] });
+  patchOverMat = overlayMat(srcTex);
+  clearPatches();
+}
+
+function clearPatches() {
+  for (const p of patches) { world.remove(p.mesh); world.remove(p.over); p.mesh.geometry.dispose(); }
+  patches = [];
+  for (const h of holeRects) h.set(0, 0, -1, -1);
+}
+
+/** 堰堤のまわり (堆砂の範囲と堤体) を元の細かさの地形で描き直す */
+function updatePatches() {
+  clearPatches();
+  if (!S.ctx || S.tg.step === 1) return;
+  const { W, H, cell } = S.ctx;
+  const { step, nx, ny } = S.tg;
+  const cMax = (nx - 1) * step, rMax = (ny - 1) * step;
+  // 堰堤ごとの範囲 (セル番号の長方形)
+  let rects = [];
+  for (const d of S.dams) {
+    if (!d.result) continue;
+    let c0 = Infinity, c1 = -1, r0 = Infinity, r1 = -1;
+    const add = (c, r) => { if (c < c0) c0 = c; if (c > c1) c1 = c; if (r < r0) r0 = r; if (r > r1) r1 = r; };
+    if (d.result.cells) for (const i of d.result.cells) add(i % W, (i / W) | 0);
+    add(d.idx % W, (d.idx / W) | 0);
+    if (d.body) {
+      const bb = new THREE.Box3().setFromObject(d.body);
+      add(Math.floor(bb.min.x / cell), Math.floor(bb.min.z / cell));
+      add(Math.ceil(bb.max.x / cell), Math.ceil(bb.max.z / cell));
+    }
+    const m = 3; // 少し広めに
+    rects.push([Math.max(0, c0 - m), Math.min(cMax, c1 + m), Math.max(0, r0 - m), Math.min(rMax, r1 + m)]);
+  }
+  // 重なる長方形はまとめる (同じ所を 2 枚で描かない)
+  for (let again = true; again;) {
+    again = false;
+    for (let a = 0; a < rects.length && !again; a++) {
+      for (let b = a + 1; b < rects.length; b++) {
+        const A = rects[a], B = rects[b];
+        if (A[0] <= B[1] + 1 && B[0] <= A[1] + 1 && A[2] <= B[3] + 1 && B[2] <= A[3] + 1) {
+          rects[a] = [Math.min(A[0], B[0]), Math.max(A[1], B[1]), Math.min(A[2], B[2]), Math.max(A[3], B[3])];
+          rects.splice(b, 1); again = true; break;
+        }
+      }
+    }
+  }
+  rects = rects.slice(0, MAX_HOLES);
+  const z = S.zd, zmin = S.meta.zmin;
+  const tn = terrain.geometry.getAttribute('normal');
+  const zAt = (c, r) => z[r * W + c] - zmin;
+  rects.forEach(([a0, a1, b0, b1], k) => {
+    // 間引いた地形の頂点 (step の倍数) にそろえる
+    const c0 = Math.floor(a0 / step) * step, c1 = Math.min(cMax, Math.ceil(a1 / step) * step);
+    const r0 = Math.floor(b0 / step) * step, r1 = Math.min(rMax, Math.ceil(b1 / step) * step);
+    if (c1 <= c0 || r1 <= r0) return;
+    const mx = c1 - c0 + 1, my = r1 - r0 + 1;
+    const pos = new Float32Array(mx * my * 3), uv = new Float32Array(mx * my * 2);
+    const edgeN = [];
+    for (let j = 0; j < my; j++) {
+      for (let i = 0; i < mx; i++) {
+        const c = c0 + i, r = r0 + j, q = j * mx + i;
+        let y = zAt(c, r);
+        const eRow = j === 0 || j === my - 1, eCol = i === 0 || i === mx - 1;
+        // 縁の点は、間引いた地形の辺 (となりの 2 点を結ぶ直線) の上にそろえる → すき間ができない
+        if (eRow && c % step) y = 0.5 * (zAt(c - 1, r) + zAt(c + 1, r));
+        else if (eCol && r % step) y = 0.5 * (zAt(c, r - 1) + zAt(c, r + 1));
+        if (eRow || eCol) edgeN.push(q, c, r);
+        pos[q * 3] = c * cell; pos[q * 3 + 1] = y; pos[q * 3 + 2] = r * cell;
+        uv[q * 2] = (c + 0.5) / W; uv[q * 2 + 1] = 1 - (r + 0.5) / H;
+      }
+    }
+    const idx = new Uint32Array((mx - 1) * (my - 1) * 6);
+    let t = 0;
+    for (let j = 0; j < my - 1; j++) {
+      for (let i = 0; i < mx - 1; i++) {
+        const a = j * mx + i, b = a + 1, c2 = a + mx, d = c2 + 1;
+        idx[t++] = a; idx[t++] = c2; idx[t++] = b;
+        idx[t++] = b; idx[t++] = c2; idx[t++] = d;
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeVertexNormals();
+    // 縁の法線は間引いた地形と同じにする (陰の境目が見えないように)
+    const nn = g.getAttribute('normal'), v = new THREE.Vector3(), v2 = new THREE.Vector3();
+    const coarseN = (c, r) => v2.fromBufferAttribute(tn, (r / step) * nx + c / step);
+    for (let e = 0; e < edgeN.length; e += 3) {
+      const q = edgeN[e], c = edgeN[e + 1], r = edgeN[e + 2];
+      if (c % step === 0 && r % step === 0) v.copy(coarseN(c, r));
+      else if (c % step) v.copy(coarseN(c - 1, r)).add(coarseN(c + 1, r)).normalize();
+      else v.copy(coarseN(c, r - 1)).add(coarseN(c, r + 1)).normalize();
+      nn.setXYZ(q, v.x, v.y, v.z);
+    }
+    const mesh = new THREE.Mesh(g, patchMat), over = new THREE.Mesh(g, patchOverMat);
+    over.visible = srcOverlay.visible;
+    world.add(mesh); world.add(over);
+    patches.push({ mesh, over });
+    const eps = 0.01;
+    holeRects[k].set(c0 * cell + eps, r0 * cell + eps, c1 * cell - eps, r1 * cell - eps);
+  });
 }
 
 function setLayer(k) {
   S.layer = k;
-  terrain.material.map = S.textures[k];
-  terrain.material.needsUpdate = true;
+  for (const m of [terrain.material, patchMat]) { m.map = S.textures[k]; m.needsUpdate = true; }
   buildLayerButtons();
 }
 
@@ -199,18 +334,21 @@ function updateChannels() {
   streams = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true }));
   world.add(streams);
   // しきい値が変わると計算も変わる
-  for (const d of S.dams) recompute(d);
+  if (S.dams.length) refresh();
   invalidateScan();
   renderPanel();
 }
 
 // ------------------------------------------------------------------ 堰堤
 function params() {
+  const t = TYPE_OPTS[$('pType').value] || TYPE_OPTS.closed;
   return {
     height: +$('pH').value, ratio: +$('pRatio').value,
-    damType: $('pType').value, removal: $('pRem').checked, normalRatio: +$('pNorm').value,
+    damType: t.damType, look: t.look, removal: $('pRem').checked, normalRatio: +$('pNorm').value,
+    permHeight: +$('pPerm').value,
     slopeWindow: +$('pWin').value, crestWidth: +$('pB').value,
     upSlope: +$('pUp').value, downSlope: +$('pDn').value,
+    notchWidth: +$('pNw').value, notchDepth: +$('pNd').value,
   };
 }
 
@@ -250,17 +388,20 @@ function getSources(d) {
 function clearDams() {
   stopPlay();
   for (const d of S.dams) disposeDam(d);
-  S.dams = []; S.active = null;
+  S.dams = []; S.active = null; S.plan = null;
+  clearPatches();
   invalidateScan();
   renderPanel();
 }
 
+function disposeObj(o) {
+  if (!o) return;
+  world.remove(o);
+  o.traverse((m) => { if (m.geometry) m.geometry.dispose(); if (m.material) m.material.dispose(); });
+}
+
 function disposeDam(d) {
-  for (const k of ['deposit', 'body', 'fill', 'normal']) {
-    const m = d[k];
-    if (m) { world.remove(m); m.geometry.dispose(); m.material.dispose(); }
-    d[k] = null;
-  }
+  for (const k of ['deposit', 'body', 'fill', 'normal']) { disposeObj(d[k]); d[k] = null; }
 }
 
 /** 編集中の堰堤を地点 idx へ置く (比較に残した堰堤は動かさず、編集中の堰堤を 1 つだけ使う) */
@@ -269,57 +410,122 @@ function placeDam(idx) {
   stopPlay();
   let d = S.active;
   if (!d || d.kept) {
-    const old = d;
     d = S.dams.find((x) => !x.kept);
     if (!d) { d = { id: S.nextId++, idx, kept: false }; S.dams.push(d); }
     S.active = d;
-    if (old) updateFill(old); // 前の堰堤は 100% の表示に戻す
   }
   d.idx = idx;
-  recompute(d, params(), outParams());
+  d.params = params(); d.outParams = outParams();
+  refresh(d);
   renderPanel();
   if (S.scan) drawChart();
 }
 
-/** 堰堤 d を計算し直す。p・o を渡したときはそれを条件にする (入力欄が正しいときだけ渡す) */
-function recompute(d, p = d.params, o = d.outParams) {
-  d.params = { ...p }; d.outParams = { ...o };
-  d.result = evalDam(S.ctx, d.idx, d.params);
+/**
+ * 計算し直して表示を作り直す。changed を渡したときはその堰堤だけ (まとめて計算しないとき)。
+ * まとめて計算するとき (S.series) は、ほかの堰堤の堤体が堆砂を止めるので全部を計算し直す。
+ */
+function refresh(changed = null) {
+  const list = S.series || !changed ? S.dams : [changed];
+  if (S.series) for (const d of S.dams) d.wall = damWall(S.ctx, d.idx, d.params);
+  for (const d of list) recompute(d);
+  routeAll();
+  for (const d of S.dams) updateFill(d);
+  updatePatches();
+  if (S.active) updateSources();
+}
+
+/** 堰堤 d を計算し直す (条件は d.params / d.outParams) */
+function recompute(d) {
+  const barriers = S.series ? S.dams.filter((x) => x !== d && x.wall).map((x) => x.wall) : null;
+  const p = { ...d.params, barriers };
+  d.result = evalDam(S.ctx, d.idx, p);
   d.out = outflowVolume(getSources(d), d.result.i0, d.outParams);
-  d.table = fillTable(S.ctx, d.idx, d.params, 24);
+  d.table = fillTable(S.ctx, d.idx, p, 24, 'debris');
+  // 不透過型・部分透過型 (除石なし): ふだんの土砂が先にたまる。その表も作る
+  d.ntable = d.result.damType !== 'open' && !d.result.removal ? fillTable(S.ctx, d.idx, p, 16, 'normal') : null;
+  d.barriers = barriers;
   disposeDam(d);
-  d.deposit = buildDeposit(d.result.cells, d.result.depths, { ghost: true, dam: d.idx, damDepth: d.result.height });
-  if (d.result.damType !== 'open' && !d.result.removal) {
-    // 不透過型 (除石なし): ふだんから平常時堆砂勾配までたまっている部分
-    d.normal = buildDeposit(d.result.normalCells, d.result.normalDepths, { color: [0.55, 0.52, 0.48], dam: d.idx, damDepth: d.result.height, opacity: 0.9 });
-  }
+  d.deposit = buildDeposit(d.result.cells, d.result.depths, { ghost: true, dam: d.idx, damDepth: d.result.height, axis: d.result.axis });
   d.body = buildDamBody(d.result, d.params);
-  for (const m of [d.deposit, d.normal, d.body]) if (m) world.add(m);
-  updateFill(d);
-  if (d === S.active) updateSources();
+  for (const m of [d.deposit, d.body]) if (m) world.add(m);
 }
 
 const outV = (d) => (d.out && !d.out.error ? d.out.V : 0);
+/** この堰堤に来る量 (まとめて計算するときは上流の堰堤でとめた分を引いた量) */
+const inflowOf = (d) => (d.flow ? d.flow.inflow : outV(d));
 
-// 流れてきた土砂がたまった部分 (濃い色) を作り直す
+/** 上流→下流に土砂を流して、来る量・とめる量・下流へ出る量を決める */
+function routeAll() {
+  const ds = S.dams.filter((d) => d.result);
+  if (S.series && ds.length) {
+    S.plan = routePlan(S.ctx, ds.map((d) => ({ idx: d.idx, cells: d.result.axisCells, Vout: outV(d), Vtrap: d.result.Vtrap })));
+    ds.forEach((d, k) => { d.flow = S.plan.per[k]; });
+    S.plan.dams = ds;
+  } else {
+    S.plan = null;
+    for (const d of ds) {
+      const V = outV(d), cap = Math.min(V, d.result.Vtrap);
+      d.flow = { inflow: V, captured: cap, passed: V - cap, upCaptured: 0, down: -1 };
+    }
+  }
+}
+
+/** スライダーの位置 → { normal: ふだんの土砂の進み 0〜1 (無ければ null), debris: 土石流の進み 0〜1 } */
+function stageOf(d, prog) {
+  if (!d.ntable) return { normal: null, debris: prog };
+  return { normal: Math.min(1, prog / P1), debris: Math.max(0, (prog - P1) / (1 - P1)) };
+}
+
+/** 土石流の段階でたまる量: この堰堤でとまる量 (来る量と容量の小さいほう) を、進みに合わせて */
+const debrisVin = (d, debris) => Math.min(inflowOf(d), d.result.Vtrap) * debris;
+
+/** スライダーの横の % と、その下の説明 */
+function progText(d) {
+  const prog = +$('prog').value / 100;
+  const short = Math.round(prog * 100) + '%';
+  if (!d || !d.result) return [short, ''];
+  const r = d.result, st = stageOf(d, prog);
+  if (st.normal !== null && st.normal < 1) {
+    return [short, `① ふだんの土砂 (灰色) が河床からたまる … 平常時堆砂面までの ${fmt(st.normal * 100)}% (${fmtV(r.Vnormal * st.normal)})`];
+  }
+  const Vin = debrisVin(d, st.debris), V = inflowOf(d), head = d.ntable ? '② 土石流の土砂 (だいだい色) が' + (r.damType === 'partial' ? 'ふだんの土砂の上' : '平常時堆砂面の上') + 'にたまる' : '土石流の土砂 (だいだい色) が河床からたまる';
+  if (st.debris >= 1 && V > r.Vtrap && r.Vtrap > 0) return [short, `${d.ntable ? '② ' : ''}満砂。とめるのは ${fmtV(r.Vtrap)}、あふれた ${fmtV(V - r.Vtrap)} は下流へ`];
+  return [short, `${head} … ${fmtV(Vin)}` + (V > 0 ? ` / とまる量 ${fmtV(Math.min(V, r.Vtrap))}` : '')];
+}
+function showProg(d) { const [a, b] = progText(d); $('progV').textContent = a; $('progHelp').textContent = b; }
+
+// たまる様子: ふだんの土砂 (灰色) → 土石流の土砂 (だいだい色) の順に、下から積み上げて描く
 function updateFill(d) {
-  if (d.fill) { world.remove(d.fill); d.fill.geometry.dispose(); d.fill.material.dispose(); d.fill = null; }
+  for (const k of ['fill', 'normal']) { disposeObj(d[k]); d[k] = null; }
   if (!d.result) return;
-  const prog = d === S.active ? +$('prog').value / 100 : 1;
   const r = d.result;
-  const Vin = outV(d) * prog;
-  const full = r.Vtrap > 0 && Vin >= r.Vtrap;
+  const prog = d === S.active ? +$('prog').value / 100 : 1;
+  const st = stageOf(d, prog);
+  const anchorDepth = r.nAnchor - r.zb; // 平常時堆砂面の、堰堤の位置での厚さ
+  if (st.normal !== null && st.normal > 1e-3 && r.Vnormal > 0) {
+    let cells = r.normalCells, depths = r.normalDepths, dd = anchorDepth;
+    if (st.normal < 1) {
+      const t = fillParam(d.ntable, r.Vnormal * st.normal);
+      const f = fillSurface(S.ctx, d.idx, { ...d.params, barriers: d.barriers }, 'normal', t);
+      cells = f.cells; depths = f.depths; dd = f.anchor - r.zb;
+    }
+    d.normal = buildDeposit(cells, depths, { color: [0.55, 0.52, 0.48], dam: d.idx, damDepth: dd, opacity: 1, axis: r.axis });
+    if (d.normal) world.add(d.normal);
+  }
+  const Vin = debrisVin(d, st.debris);
+  const full = r.Vtrap > 0 && Vin >= r.Vtrap * 0.999;
   if (d.deposit) d.deposit.visible = !full;
   if (!(Vin > 0) || !(r.Vtrap > 0)) return;
   let cells, depths, damDepth = r.height;
   if (full) { cells = r.cells; depths = r.depths; } else {
     const t = fillParam(d.table, Vin);
     if (t <= 1e-3) return;
-    const f = fillSurface(S.ctx, d.idx, d.params, d.table.mode, t);
+    const f = fillSurface(S.ctx, d.idx, { ...d.params, barriers: d.barriers }, d.table.mode, t);
     cells = f.cells; depths = f.depths;
-    if (d.table.mode === 'height') damDepth = r.height * t;
+    damDepth = f.anchor - r.zb;
   }
-  d.fill = buildDeposit(cells, depths, { dmax: r.maxDepth, dam: d.idx, damDepth });
+  d.fill = buildDeposit(cells, depths, { dmax: r.maxDepth, dam: d.idx, damDepth, axis: r.axis });
   if (d.fill) world.add(d.fill);
 }
 
@@ -328,6 +534,7 @@ function updateSources() {
   const on = $('srcOn').checked && S.active;
   $('srcBox').hidden = !on;
   srcOverlay.visible = !!on;
+  for (const p of patches) p.over.visible = !!on;
   if (!on) { clearPath(); return; }
   const key = S.active.idx + ':' + S.ctx.chThreshold;
   if (key === srcKey) return;
@@ -406,29 +613,49 @@ function buildDeposit(cells, depths, opt = {}) {
     const c = i % W, rr = (i / W) | 0;
     if (c < c0) c0 = c; if (c > c1) c1 = c; if (rr < r0) r0 = rr; if (rr > r1) r1 = rr;
   }
+  // まわりに 1 セル広げる (いちばん外の堆砂セルにも、へりの三角形を付けるため)
+  c0 = Math.max(0, c0 - 1); r0 = Math.max(0, r0 - 1); c1 = Math.min(W - 1, c1 + 1); r1 = Math.min(S.ctx.H - 1, r1 + 1);
   const nx = c1 - c0 + 1, ny = r1 - r0 + 1;
   const dep = new Float32Array(nx * ny).fill(NaN);
   for (let k = 0; k < cells.length; k++) {
     const i = cells[k];
     dep[(((i / W) | 0) - r0) * nx + (i % W) - c0] = depths[k];
   }
-  // 堰堤のセルも面に含める (堤の上流面まで面がつながるように)
+  // 堰堤のセルも面に含める (堤の上流面まで面がつながるように)。天端より上には出さない
+  let damK = -1;
   if (opt.dam !== undefined) {
     const dc = opt.dam % W - c0, dr = ((opt.dam / W) | 0) - r0;
-    if (dc >= 0 && dc < nx && dr >= 0 && dr < ny) dep[dr * nx + dc] = opt.damDepth;
+    if (dc >= 0 && dc < nx && dr >= 0 && dr < ny) { damK = dr * nx + dc; dep[damK] = opt.damDepth; }
   }
   const pos = new Float32Array(nx * ny * 3), colr = new Float32Array(nx * ny * 3);
   let dmax = opt.dmax || 0;
   if (!dmax) for (const v of depths) if (v > dmax) dmax = v;
   dmax = Math.max(1, dmax);
   const tmp = new THREE.Color();
+  const off = opt.ghost ? 0.05 : opt.color ? 0.12 : 0.2; // 地形とちらつかないよう少し浮かせる
+  const zmin = S.meta.zmin;
   for (let j = 0; j < ny; j++) {
     for (let i = 0; i < nx; i++) {
       const k = j * nx + i, gi = (r0 + j) * W + (c0 + i);
       const d = dep[k];
+      const ground = z[gi] - zmin;
+      let y = ground + (d > 0 ? d : 0) + (k === damK ? -0.05 : off);
+      if (!(d > 0)) {
+        // たまっていない点: となりの堆砂面の高さ (平均) が地面より低ければ、その高さに置く。
+        // へりの三角形は堆砂面のまま斜面の中へ入り、地面との交わりがきれいな境目になる (斜面をよじ登らない)
+        let sum = 0, cnt = 0;
+        for (let dj = -1; dj <= 1; dj++) {
+          const jj = j + dj; if (jj < 0 || jj >= ny) continue;
+          for (let di = -1; di <= 1; di++) {
+            const ii = i + di; if (ii < 0 || ii >= nx || (!di && !dj)) continue;
+            const kk = jj * nx + ii;
+            if (dep[kk] > 0) { sum += z[(r0 + jj) * W + c0 + ii] - zmin + dep[kk]; cnt++; }
+          }
+        }
+        if (cnt) y = Math.min(y, sum / cnt + off);
+      }
       pos[k * 3] = (c0 + i) * cell;
-      // たまっていない点は地面の高さに置く (へりが地面につながり、すき間が見えない)
-      pos[k * 3 + 1] = z[gi] - S.meta.zmin + (d > 0 ? d : 0) + (opt.ghost ? 0.05 : opt.color ? 0.12 : 0.2);
+      pos[k * 3 + 1] = y;
       pos[k * 3 + 2] = (r0 + j) * cell;
       const t = d > 0 ? Math.min(1, d / dmax) : 0;
       if (opt.ghost) tmp.setRGB(0.55, 0.8, 1.0);
@@ -437,14 +664,24 @@ function buildDeposit(cells, depths, opt = {}) {
       colr[k * 3] = tmp.r; colr[k * 3 + 1] = tmp.g; colr[k * 3 + 2] = tmp.b;
     }
   }
+  // 堤軸より下流側 (堤体の中・下流) の点は使わない (水通しから面がはみ出さないように)
+  const down = new Uint8Array(nx * ny);
+  if (opt.axis) {
+    const a = opt.axis, reach = Math.max(a.wleft, a.wright) + 4;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const dc = (c0 + i - a.c) * cell, dr = (r0 + j - a.r) * cell;
+      const u = dc * a.fx + dr * a.fy, sAx = Math.abs(dc * a.ax + dr * a.ay);
+      if (u > 0.25 * cell && sAx <= reach) down[j * nx + i] = 1;
+    }
+  }
   const idx = [];
   for (let j = 0; j < ny - 1; j++) {
     for (let i = 0; i < nx - 1; i++) {
       const a = j * nx + i, b = a + 1, c = a + nx, e = c + 1;
-      // 1 点でもたまっていれば三角形を張る (へりは地面へ下りる)
+      // 1 点でもたまっていれば三角形を張る (へりは堆砂面のまま斜面の中へ)
       const A = dep[a] > 0, B = dep[b] > 0, C = dep[c] > 0, E = dep[e] > 0;
-      if (A || C || B) idx.push(a, c, b);
-      if (B || C || E) idx.push(b, c, e);
+      if ((A || C || B) && !(down[a] || down[c] || down[b])) idx.push(a, c, b);
+      if ((B || C || E) && !(down[b] || down[c] || down[e])) idx.push(b, c, e);
     }
   }
   const g = new THREE.BufferGeometry();
@@ -458,26 +695,89 @@ function buildDeposit(cells, depths, opt = {}) {
   }));
 }
 
-// 堤体 (台形断面を堤軸方向に伸ばした柱)
+// 堤体の見た目 (型式ごと)。計算の堤体積は、すき間も埋めた形の目安
+const CONCRETE = 0x9aa3a8, STEEL = 0x8a5232;
 function buildDamBody(r, p) {
   const { cell } = S.ctx;
-  const { c, r: row, ax, ay, left, right, fx, fy } = r.axis;
-  const cx = c * cell, cz = row * cell;
-  const yb = r.zb - S.meta.zmin - 3, yt = r.crest - S.meta.zmin;
-  const h = yt - yb;
-  const up = p.crestWidth / 2 + p.upSlope * h, dn = p.crestWidth / 2 + p.downSlope * h;
-  // 断面 (u: 下流方向, v: 高さ)
-  const sec = [[-up, yb], [dn, yb], [p.crestWidth / 2, yt], [-p.crestWidth / 2, yt]];
-  const L1 = left + 2, L2 = right + 2; // 袖を少し地山へ入れる
-  const P = [];
-  for (const s of [L1, -L2]) {
-    for (const [u, v] of sec) P.push(cx + ax * s + fx * u, v, cz + ay * s + fy * u);
+  const { c, r: row, ax, ay, wleft, wright, half, wing, fx, fy } = r.axis;
+  const cx = c * cell, cz = row * cell, zmin = S.meta.zmin;
+  const crest = r.crest - zmin, zb = r.zb - zmin, yb = zb - 3;
+  const cw = p.crestWidth, up = p.upSlope, dn = p.downSlope;
+  const conc = [], steel = []; // 三角形の頂点 (x, y, z) の並び
+  const P = (s, u, y) => [cx + ax * s + fx * u, y, cz + ay * s + fy * u];
+  // 上端 ref の台形断面を yBot〜yTop で切った柱を、堤軸の s0〜s1 に置く
+  const prism = (out, s0, s1, yBot, yTop, ref) => {
+    if (!(s1 > s0 + 1e-6) || !(yTop > yBot + 1e-6)) return;
+    const U = (y) => -(cw / 2 + up * (ref - y)), D = (y) => cw / 2 + dn * (ref - y);
+    const sec = [[U(yBot), yBot], [D(yBot), yBot], [D(yTop), yTop], [U(yTop), yTop]];
+    const A = sec.map(([u, y]) => P(s0, u, y)), B = sec.map(([u, y]) => P(s1, u, y));
+    const quad = (q0, q1, q2, q3) => out.push(...q0, ...q1, ...q2, ...q0, ...q2, ...q3);
+    quad(A[0], A[1], A[2], A[3]);
+    quad(B[0], B[3], B[2], B[1]);
+    for (let k = 0; k < 4; k++) { const k2 = (k + 1) % 4; quad(A[k], B[k], B[k2], A[k2]); }
+  };
+  // 鋼管 (円柱) を点 a から b へ
+  const tmpM = new THREE.Matrix4(), tmpQ = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0);
+  const tube = (a, b, rad) => {
+    const va = new THREE.Vector3(...a), vb = new THREE.Vector3(...b), dir = vb.clone().sub(va);
+    const len = dir.length(); if (!(len > 1e-3)) return;
+    const g = new THREE.CylinderGeometry(rad, rad, len, 8, 1, false).toNonIndexed();
+    tmpQ.setFromUnitVectors(Y, dir.normalize());
+    tmpM.compose(va.clone().add(vb).multiplyScalar(0.5), tmpQ, new THREE.Vector3(1, 1, 1));
+    g.applyMatrix4(tmpM);
+    steel.push(...g.getAttribute('position').array);
+    g.dispose();
+  };
+  // 堤軸の区間: 袖 (外側、天端 + 袖の高さ) と 水通し (中央、天端)
+  const sL = wleft + 2, sR = -(wright + 2); // 袖を少し地山へ入れる
+  const n0 = wing > 0 ? Math.max(-half, sR) : sR, n1 = wing > 0 ? Math.min(half, sL) : sL;
+  if (wing > 0) {
+    prism(conc, Math.max(half, sR), sL, yb, crest + wing, crest + wing);
+    prism(conc, sR, Math.min(-half, sL), yb, crest + wing, crest + wing);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
-  g.setIndex([0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 1, 5, 6, 1, 6, 2, 2, 6, 7, 2, 7, 3, 3, 7, 4, 3, 4, 0]);
-  const g2 = g.toNonIndexed(); g2.computeVertexNormals();
-  return new THREE.Mesh(g2, new THREE.MeshLambertMaterial({ color: 0x9aa3a8, side: THREE.DoubleSide }));
+  // 水通しの部分 (型式で変わる)
+  const kind = r.damType === 'partial' ? 'partial' : r.damType === 'open' ? (p.look === 'slit' ? 'slit' : 'steel') : 'solid';
+  const piers = (yBot) => { // スリット: 柱 (コンクリート) とすき間を交互に
+    const Wz = n1 - n0, ws = Math.min(1.5, Wz / 3);
+    let n = Math.max(1, Math.round((Wz - 2.5) / (2.5 + ws)));
+    let wp = (Wz - n * ws) / (n + 1);
+    while (n > 1 && wp < 0.8) { n--; wp = (Wz - n * ws) / (n + 1); }
+    for (let k = 0; k <= n; k++) { const a = n0 + k * (wp + ws); prism(conc, a, a + wp, yBot, crest, crest); }
+  };
+  if (kind === 'solid') prism(conc, n0, n1, yb, crest, crest);
+  else if (kind === 'partial') {
+    const yp = crest - Math.max(0, r.permHeight); // 透過部の下端
+    prism(conc, n0, n1, yb, yp, crest);
+    piers(yp);
+  } else if (kind === 'slit') {
+    prism(conc, n0, n1, yb, zb, crest);
+    piers(zb);
+  } else {
+    // 鋼製の格子: 上流・下流の 2 列の鋼管と、横の梁
+    const yS = zb + 0.5;
+    prism(conc, n0, n1, yb, yS, crest);
+    const cols = [];
+    const nC = Math.max(2, Math.round((n1 - n0 - 1.2) / 2) + 1);
+    for (let k = 0; k < nC; k++) cols.push(n0 + 0.6 + (n1 - n0 - 1.2) * k / (nC - 1));
+    const rows = [-Math.min(1.2, cw / 2 - 0.3), Math.min(1.2, cw / 2 - 0.3)];
+    const levels = [];
+    for (let y = yS + 2.5; y < crest - 0.5; y += 2.5) levels.push(y);
+    levels.push(crest - 0.3);
+    for (const s of cols) for (const u of rows) tube(P(s, u, yS), P(s, u, crest), 0.4);
+    for (const y of levels) {
+      for (const u of rows) tube(P(cols[0], u, y), P(cols[cols.length - 1], u, y), 0.25);
+      for (const s of cols) tube(P(s, rows[0], y), P(s, rows[1], y), 0.25);
+    }
+  }
+  const grp = new THREE.Group();
+  for (const [arr, color] of [[conc, CONCRETE], [steel, STEEL]]) {
+    if (!arr.length) continue;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+    g.computeVertexNormals();
+    grp.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide })));
+  }
+  return grp;
 }
 
 function moveActive(stepM) {
@@ -506,8 +806,10 @@ function renderPanel() {
   $('pHV').textContent = (+$('pH').value).toFixed(1) + ' m';
   $('pRatioV').textContent = (+$('pRatio').value).toFixed(2);
   $('exagV').textContent = (+$('exag').value).toFixed(1) + ' 倍';
-  const closed = $('pType').value !== 'open';
+  const tk = $('pType').value, closed = tk === 'closed' || tk === 'partial';
   for (const id of ['pRemRow', 'pNormRow', 'pNormHelp']) $(id).style.display = closed ? '' : 'none';
+  $('pPermRow').style.display = tk === 'partial' ? '' : 'none';
+  showProg(d);
   if (d && d.result) {
     const r = d.result, o = d.out, src = d.src;
     const [X, Y] = toXY(d.idx);
@@ -522,20 +824,26 @@ function renderPanel() {
     if (r.edge) warns.push('堤軸 (堰堤の横の線) がデータの範囲の端・データの無い所にかかっています。堤体積は正しくありません。');
     else if (r.notClosed) warns.push('袖の先で地面がまた低くなっています (小さな高まりで止まっただけ)。谷が閉じていない可能性があります。');
     else if (r.open) warns.push('谷が開けすぎていて、堤軸が両岸に届きません。');
+    else if (r.wingOpen) warns.push(`袖の上端の高さ (水通し天端 + ${fmt(r.axis.wing, 1)} m) では、袖の端が両岸の地山に届きません。堤体積と袖の端までの堤長は、袖を最大長まで延ばした概算です。水通しの深さを小さくするか、谷の狭い所に置いてください。`);
     const si = r.slopeInfo || {};
     if (si.adverse) warns.push('堰堤の上流の河床が堰堤より低い (逆勾配) ため、現渓床勾配を 0 としています。この地点の結果は使えません。');
     else if (si.short) warns.push(`上流の渓流が短く、現渓床勾配を ${fmt(si.length || 0)} m の区間でしか測れていません。渓流 (青い線) の上に置き直してください。`);
     if (r.damType !== 'open' && !r.removal && !(r.capture > 0) && r.depCapped) {
       warns.push(`河床が急 (${fmt(r.i0 * 100, 1)}%) なため、計画堆砂勾配が上限 1/6 で頭打ちになり、平常時堆砂勾配 (現渓床の ${fmt(d.params.normalRatio, 2)} 倍) と同じ高さになりました。除石なしの計画捕捉量は 0 です。除石で確保する場合は ${fmtV(r.Vnormal)}。`);
     } else if (!(r.Vtrap > 0)) warns.push('この条件ではためられる容量がありません (計画堆砂面が河床より下)。');
+    if (r.axis.wing > 0 && d.params.notchWidth > r.crestLength) warns.push(`水通し幅 (${fmt(d.params.notchWidth, 1)} m) が、天端の高さでの谷の幅 (${fmt(r.crestLength, 1)} m) より広くなっています。`);
+    if (r.damType === 'partial' && d.params.permHeight > r.height) warns.push(`透過部の高さが有効高 H より高いので、H (${fmt(r.height, 1)} m) として計算しました (透過型と同じ)。`);
     if (o.error) warns.push('流出土砂量を計算できません: ' + o.error.map(esc).join(' / '));
     if (src && src.truncated) warns.push('集水域がデータの範囲の端で切れています。流出土砂量は小さく出ています。');
     $('rWarn').hidden = !warns.length;
     $('rWarn').innerHTML = warns.length ? '<ul>' + warns.map((t) => `<li>${t}</li>`).join('') + '</ul>' : '';
-    const V = outV(d), cap = Math.min(V, r.Vtrap), pass = Math.max(0, V - r.Vtrap);
+    const f = d.flow || { inflow: outV(d), captured: 0, passed: 0, upCaptured: 0 };
+    const V = f.inflow, cap = f.captured, pass = f.passed;
     $('rOut').textContent = o.error ? '—' : fmtV(V);
     $('rCap').textContent = fmtV(cap) + (V > 0 ? ` (${fmt(100 * cap / V)}%)` : '');
     $('rPass').textContent = fmtV(pass);
+    $('rOutNote').hidden = !(S.series && f.upCaptured > 0);
+    $('rOutNote').textContent = S.series && f.upCaptured > 0 ? `この地点の流出土砂量 ${fmtV(outV(d))} から、上流の堰堤でとめる ${fmtV(f.upCaptured)} を引いた量` : '';
     const fillPct = r.Vtrap > 0 ? Math.min(100, 100 * V / r.Vtrap) : 0;
     $('fillBar').style.width = fillPct + '%';
     if (!(r.Vtrap > 0)) $('fillTxt').textContent = 'ためられる容量がありません';
@@ -544,9 +852,8 @@ function renderPanel() {
       const t = fillParam(d.table, V);
       $('fillTxt').textContent = d.table.mode === 'height'
         ? `容量の ${fmt(fillPct)}% までたまる (堰堤の所で高さ 約 ${fmt(r.height * t, 1)} m / H ${fmt(r.height, 1)} m)`
-        : `容量の ${fmt(fillPct)}% までたまる (平常時の堆砂面の上に、勾配 約 ${fmt((r.inorm + (r.idep - r.inorm) * t) * 100, 1)}% までたまる)`;
+        : `容量の ${fmt(fillPct)}% までたまる (平常時の堆砂面の上のくぼみから積もる)`;
     }
-    $('progV').textContent = $('prog').value + '%';
     if (!o.error) {
       const oo = o.o;
       const bdRow = oo.bdMode === 'dem'
@@ -573,9 +880,10 @@ function renderPanel() {
       ? [['計画捕捉量', fmtV(r.capture) + ' (いまの河床〜計画堆砂面)']]
       : [['計画捕捉量', fmtV(r.capture) + ' (平常時堆砂面〜計画堆砂面)'],
         ['計画堆積量 (いまの河床〜平常時堆砂面)', fmtV(r.Vnormal) + (r.removal ? ' 除石で確保 → 容量に含める' : ' 含めない (除石で確保するなら含める)')],
-        ['平常時堆砂勾配', `${fmt(r.inorm * 100, 1)} % (${deg(r.inorm)}°)`]];
+        ['平常時堆砂勾配', `${fmt(r.inorm * 100, 1)} % (${deg(r.inorm)}°)` + (r.damType === 'partial' ? `、透過部の下端 (天端 − ${fmt(r.permHeight, 1)} m) から` : '、天端から')]];
+    const nt = r.axis.wing > 0 ? `幅 ${fmt(d.params.notchWidth, 1)} m・深さ ${fmt(r.axis.wing, 1)} m` : 'なし (天端は全部同じ高さ)';
     $('rTable').innerHTML = [
-      ['型式', TYPE_NAME[r.damType]],
+      ['型式', typeName(d.params)],
       ...typeRows,
       ['河床の標高', fmt(r.zb, 1) + ' m'],
       [`現渓床勾配 (上流 ${fmt(d.params.slopeWindow)} m の平均)`, `${fmt(r.i0 * 100, 1)} % (${fmt(r.slopeDeg, 1)}°) ${sectionName(r.slopeDeg)}`],
@@ -583,7 +891,9 @@ function renderPanel() {
       ['堆砂の長さ (渓流沿い)', fmt(r.length) + ' m'],
       ['堆砂の面積', fmt(r.Atrap) + ' m²'],
       ['最大堆砂厚', fmt(r.maxDepth, 1) + ' m'],
-      ['堤長 (天端)', fmt(r.crestLength, 1) + ' m' + (r.edge ? ' ' + W_('データ範囲の端') : r.notClosed ? ' ' + W_('谷が閉じていない') : r.open ? ' ' + W_('谷が開けすぎ') : '')],
+      ['堤長 (水通し天端の高さ)', fmt(r.crestLength, 1) + ' m' + (r.edge ? ' ' + W_('データ範囲の端') : r.notClosed ? ' ' + W_('谷が閉じていない') : r.open ? ' ' + W_('谷が開けすぎ') : '')],
+      ['水通し', nt],
+      ['堤長 (袖の端まで)', fmt(r.damLength, 1) + ' m' + (r.wingOpen ? ' ' + W_('袖が地山に届かない') : '')],
       ['集水面積 (堤軸で受ける範囲)', fmt((src ? src.total : r.catchment) / 1e6, 3) + ' km²'],
       ['渓流とみなす集水面積', fmt(S.ctx.chThreshold / 1e6, 3) + ' km²'],
       ['位置 (平面直角)', `X ${fmt(Y, 1)} / Y ${fmt(X, 1)}`],
@@ -592,8 +902,20 @@ function renderPanel() {
   // 比較表
   const tb = document.querySelector('#cmp tbody');
   tb.innerHTML = S.dams.filter((x) => x.result).map((x) => `<tr data-id="${x.id}" class="${x === S.active ? 'active' : ''}">
-    <td>${x.id}${x.kept ? '' : '*'}</td><td>${{ open: '透過', partial: '部分透過', closed: '不透過' }[x.result.damType]}</td><td>${fmt(x.params.height, 1)}</td><td>${fmt(x.result.Vtrap)}${x.result.truncated ? '⚠' : ''}</td>
-    <td>${fmt(x.result.Vdam)}${x.result.open ? '⚠' : ''}</td><td>${x.result.Vtrap > 0 && x.result.Vdam > 0 ? fmt(x.result.efficiency, 1) : '—'}</td><td>${x.out.error ? '—' : fmt(outV(x))}</td></tr>`).join('');
+    <td>${x.id}${x.kept ? '' : '*'}</td><td>${TYPE_OPTS[typeKey(x.params)].short}</td><td>${fmt(x.params.height, 1)}</td><td>${fmt(x.result.Vtrap)}${x.result.truncated ? '⚠' : ''}</td>
+    <td>${fmt(x.result.Vdam)}${x.result.open ? '⚠' : ''}</td><td>${x.result.Vtrap > 0 && x.result.Vdam > 0 ? fmt(x.result.efficiency, 1) : '—'}</td><td>${x.out.error ? '—' : fmt(inflowOf(x))}</td></tr>`).join('');
+  // まとめて計算したときの計画全体
+  const pl = S.plan;
+  $('planBox').hidden = !pl;
+  if (pl) {
+    const n = pl.dams.length, pct = pl.totalOut > 0 ? ` (${fmt(100 * pl.totalCaptured / pl.totalOut)}%)` : '';
+    $('planBox').innerHTML = `<b>計画全体 (${n} 基)</b>`
+      + `<div><span>いちばん下流の地点の流出土砂量</span><b>${fmtV(pl.totalOut)}</b></div>`
+      + `<div><span>堰堤でとめる量 (合計)</span><b>${fmtV(pl.totalCaptured)}${pct}</b></div>`
+      + `<div><span>下流へ出る量</span><b>${fmtV(pl.totalPassed)}</b></div>`
+      + (pl.outlets.length > 1 ? `<div class="note">合流しない別々の谷に ${pl.outlets.length} つの出口があります (その合計)。</div>` : '')
+      + pl.conflicts.map(([a, b]) => `<div class="note">${W_(`堰堤 ${pl.dams[a].id} と 堰堤 ${pl.dams[b].id} の堤軸が、おたがいの流れをまたいでいます (置き方が重なっています)。堰堤 ${pl.dams[a].id} を下流側として計算しました。置き直してください。`)}</div>`).join('');
+  }
   tb.querySelectorAll('tr').forEach((tr) => tr.onclick = () => {
     const x = S.dams.find((y) => y.id === +tr.dataset.id);
     if (x) selectDam(x);
@@ -602,9 +924,11 @@ function renderPanel() {
 
 function setForm(p, o) {
   $('pH').value = p.height; $('pRatio').value = p.ratio;
-  $('pType').value = p.damType; $('pRem').checked = p.removal; $('pNorm').value = p.normalRatio;
+  $('pType').value = typeKey(p); $('pRem').checked = p.removal; $('pNorm').value = p.normalRatio;
+  $('pPerm').value = p.permHeight;
   $('pWin').value = p.slopeWindow; $('pB').value = p.crestWidth;
   $('pUp').value = p.upSlope; $('pDn').value = p.downSlope;
+  $('pNw').value = p.notchWidth; $('pNd').value = p.notchDepth;
   $('oRain').value = o.rain24; $('oBd').value = o.bedWidth; $('oDe').value = o.bedDepth;
   $('oBdMode').value = o.bdMode; $('oSlMode').value = o.slideMode; $('oZb').value = o.zeroWidth; $('oZd').value = o.zeroDepth;
   $('oZa').value = o.zeroArea; $('oSv').value = o.slideSurvey; $('oMin').checked = o.baseMin;
@@ -633,21 +957,22 @@ function toXY(i) {
 
 function exportCSV() {
   if (!checkForm()) return;
-  const rows = [['id', 'kept', 'type', 'removal', 'east_m', 'north_m', 'bed_z', 'H', 'ratio', 'normal_ratio', 'i0', 'idep', 'inorm', 'section',
-    'Vtrap_m3', 'capture_m3', 'deposit_m3', 'Vnormal_m3', 'Vdam_m3', 'efficiency', 'length_m', 'area_m2', 'crest_len_m', 'catchment_km2', 'channel_thr_km2',
+  const rows = [['id', 'kept', 'type', 'look', 'removal', 'perm_height_m', 'notch_width_m', 'notch_depth_m', 'east_m', 'north_m', 'bed_z', 'H', 'ratio', 'normal_ratio', 'i0', 'idep', 'inorm', 'section',
+    'Vtrap_m3', 'capture_m3', 'deposit_m3', 'Vnormal_m3', 'Vdam_m3', 'efficiency', 'length_m', 'area_m2', 'crest_len_m', 'dam_len_m', 'catchment_km2', 'channel_thr_km2',
     'truncated', 'open', 'edge', 'not_closed',
-    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'Bd_m', 'bd_mode', 'Vcaptured_m3', 'Vpass_m3']];
+    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'Bd_m', 'bd_mode', 'plan', 'Vinflow_m3', 'Vupstream_captured_m3', 'Vcaptured_m3', 'Vpass_m3']];
   for (const d of S.dams) {
     if (!d.result) continue;
-    const r = d.result, o = d.out, [x, y] = toXY(d.idx), ok = !o.error;
-    rows.push([d.id, d.kept ? 1 : 0, r.damType, r.removal ? 1 : 0, x.toFixed(1), y.toFixed(1), r.zb.toFixed(2), r.height, r.ratio, d.params.normalRatio,
+    const r = d.result, o = d.out, [x, y] = toXY(d.idx), ok = !o.error, f = d.flow || {};
+    rows.push([d.id, d.kept ? 1 : 0, r.damType, d.params.look || '', r.removal ? 1 : 0, r.damType === 'partial' ? r.permHeight : '', d.params.notchWidth, d.params.notchDepth,
+      x.toFixed(1), y.toFixed(1), r.zb.toFixed(2), r.height, r.ratio, d.params.normalRatio,
       r.i0.toFixed(4), r.idep.toFixed(4), r.inorm.toFixed(4), sectionName(r.slopeDeg),
       r.Vtrap.toFixed(0), r.capture.toFixed(0), r.deposit.toFixed(0), r.Vnormal.toFixed(0), r.Vdam.toFixed(0), r.efficiency.toFixed(2),
-      r.length.toFixed(0), r.Atrap.toFixed(0), r.crestLength.toFixed(1), (r.catchment / 1e6).toFixed(4), (S.ctx.chThreshold / 1e6).toFixed(4),
+      r.length.toFixed(0), r.Atrap.toFixed(0), r.crestLength.toFixed(1), r.damLength.toFixed(1), (r.catchment / 1e6).toFixed(4), (S.ctx.chThreshold / 1e6).toFixed(4),
       r.truncated ? 1 : 0, r.open ? 1 : 0, r.edge ? 1 : 0, r.notClosed ? 1 : 0,
       ok ? o.V.toFixed(0) : '', ok ? o.Vmovable.toFixed(0) : '', ok ? o.Vcarry.toFixed(0) : '', ok ? o.L11.toFixed(0) : '', ok ? o.L12.toFixed(0) : '',
-      ok ? o.Bd.toFixed(2) : '', d.outParams.bdMode,
-      ok ? Math.min(o.V, r.Vtrap).toFixed(0) : '', ok ? Math.max(0, o.V - r.Vtrap).toFixed(0) : '']);
+      ok ? o.Bd.toFixed(2) : '', d.outParams.bdMode, S.series ? 1 : 0,
+      ok ? f.inflow.toFixed(0) : '', ok ? f.upCaptured.toFixed(0) : '', ok ? f.captured.toFixed(0) : '', ok ? f.passed.toFixed(0) : '']);
   }
   const blob = new Blob(['﻿' + rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
@@ -667,7 +992,11 @@ function invalidateScan() {
 async function runScan() {
   const d = S.active; if (!d || !checkForm()) return;
   const gen = ++S.scanGen;
-  const p = { ...d.params }, every = +$('pEvery').value, ctx = S.ctx; // 待つ前に条件を固める
+  // 待つ前に条件を固める (まとめて計算するときは、ほかの堰堤の堤体で堆砂が止まる)。
+  // グラフをクリックして動かすのは編集中の堰堤 (残した堰堤を選んでいるときも) なので、その堰堤の堤体は入れない
+  const mover = d.kept ? S.dams.find((x) => !x.kept) : d;
+  const barriers = S.series ? S.dams.filter((x) => x !== mover && x.wall).map((x) => x.wall) : null;
+  const p = { ...d.params, barriers }, every = +$('pEvery').value, ctx = S.ctx;
   const prof = channelProfile(ctx, d.idx);
   S.scanning = true; $('bScan').disabled = true;
   S.scan = null; S.best = [];
@@ -679,7 +1008,7 @@ async function runScan() {
     if (!res || gen !== S.scanGen || ctx !== S.ctx) return;
     S.scan = { prof, res, params: p };
     S.best = pickBest(res, 3, 150);
-    $('chartInfo').textContent = `${res.length} 地点を計算 (${TYPE_NAME[p.damType]}・H=${p.height} m)。グラフをクリックするとその地点へ移動します。`
+    $('chartInfo').textContent = `${res.length} 地点を計算 (${typeName(p)}・H=${p.height} m)。グラフをクリックするとその地点へ移動します。`
       + (S.best.length ? '上位: ' + S.best.map((b, k) => `#${k + 1} 効率 ${fmt(b.efficiency, 1)} (${fmtV(b.Vtrap)})`).join(' / ')
         : '堤が両岸に届き、データの端で切れていない地点がありませんでした。');
     drawChart();
@@ -811,7 +1140,7 @@ canvas.addEventListener('pointermove', (e) => {
 });
 
 let pending = false;
-const DAM_IDS = ['pH', 'pRatio', 'pNorm', 'pWin', 'pB', 'pUp', 'pDn'];
+const DAM_IDS = ['pH', 'pRatio', 'pNorm', 'pPerm', 'pWin', 'pB', 'pUp', 'pDn', 'pNw', 'pNd'];
 const OUT_IDS = ['oRain', 'oBd', 'oDe', 'oZb', 'oZd', 'oZa', 'oSv', 'oKv', 'oPhi', 'oSig', 'oRho', 'oCs'];
 function onParam(damChanged) {
   if (damChanged && (S.scan || S.scanning)) {
@@ -824,12 +1153,23 @@ function onParam(damChanged) {
   pending = true;
   requestAnimationFrame(() => {
     pending = false;
-    if (S.active && checkForm()) { stopPlay(); recompute(S.active, params(), outParams()); renderPanel(); }
+    if (S.active && checkForm()) {
+      stopPlay();
+      S.active.params = params(); S.active.outParams = outParams();
+      refresh(S.active); renderPanel();
+    }
   });
 }
 for (const id of DAM_IDS) $(id).addEventListener('input', () => onParam(true));
 for (const id of OUT_IDS) $(id).addEventListener('input', () => onParam(false));
 for (const id of ['pType', 'pRem']) $(id).addEventListener('change', () => onParam(true));
+$('planOn').addEventListener('change', () => {
+  S.series = $('planOn').checked;
+  stopPlay();
+  if (S.dams.length) refresh();
+  invalidateScan();
+  renderPanel();
+});
 for (const id of ['oBdMode', 'oSlMode', 'oMin']) $(id).addEventListener('change', () => { syncOutForm(); onParam(false); });
 $('pEvery').addEventListener('input', () => checkForm());
 function syncOutForm() {
@@ -839,7 +1179,7 @@ function syncOutForm() {
 syncOutForm();
 let progPending = false;
 $('prog').addEventListener('input', () => {
-  $('progV').textContent = $('prog').value + '%';
+  showProg(S.active);
   if (progPending || !S.active) return;
   progPending = true;
   requestAnimationFrame(() => { progPending = false; if (S.active) updateFill(S.active); });
@@ -854,11 +1194,11 @@ $('bPlay').onclick = () => {
   if (playing) { stopPlay(); return; }
   const d = S.active; if (!d) return;
   $('bPlay').textContent = '■';
-  const t0 = performance.now(), dur = 5000;
+  const t0 = performance.now(), dur = d.ntable ? 7000 : 5000;
   const tick = () => {
     if (S.active !== d) { stopPlay(); return; }
     const t = Math.min(1, (performance.now() - t0) / dur);
-    $('prog').value = Math.round(t * 100); $('progV').textContent = $('prog').value + '%';
+    $('prog').value = Math.round(t * 100); showProg(d);
     updateFill(d);
     if (t < 1) playing = requestAnimationFrame(tick); else stopPlay();
   };
@@ -876,8 +1216,11 @@ $('bDel').onclick = () => {
   stopPlay();
   disposeDam(d); S.dams = S.dams.filter((x) => x !== d);
   S.active = null;
+  invalidateScan();
   const next = S.dams[S.dams.length - 1];
-  if (next) selectDam(next); else { renderPanel(); updateSources(); }
+  // まとめて計算しているときは、残りの堰堤の堆砂 (堤体で止まる所) と土砂の流れが変わる
+  if (S.series && next) refresh(); else { routeAll(); updatePatches(); }
+  if (next) selectDam(next); else { S.plan = null; renderPanel(); updateSources(); }
 };
 $('bCsv').onclick = exportCSV;
 $('srcOn').addEventListener('change', updateSources);
@@ -905,4 +1248,4 @@ document.addEventListener('click', (e) => {
   const box = document.createElement('div'); box.className = 'qbox'; box.textContent = q.dataset.h;
   host.after(box); q.classList.add('on');
 }, true);
-window.DamSight = { S, placeDam, selectDam, runScan, setLayer, camera, controls }; // 確認・自動テスト用
+window.DamSight = { S, placeDam, selectDam, runScan, setLayer, refresh, camera, controls, dbg: { patches: () => patches, holeRects, terrain: () => terrain } }; // 確認・自動テスト用

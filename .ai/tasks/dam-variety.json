@@ -1,0 +1,30 @@
+{
+ "external_dependency": false,
+ "important": true,
+ "work_type": "implementation",
+ "workflow": {
+  "mode": "normal"
+ },
+ "role": "lead",
+ "title": "DamSight いろいろな堰堤 (型式・水通しと袖・まとめて計算) と 3D の浮き・たまる順番の直し",
+ "target": "web/js/core.js, web/js/app.js, web/index.html, web/css/app.css, README.md, tests/",
+ "change": "部分透過型・透過型 (鋼製/スリット) の追加、水通しと袖の堤体積、複数の堰堤をまとめて計算 (越えない線と上流から順の土砂の受け渡し)、3D の細かい地形パッチ、堆砂のへりの処理、ふだんの土砂→土石流の 2 段階で下からたまる表示。 レビュー対応: routePlan のトポロジカル順と輪の処理、ほかの堰堤の堤体を越える判定 (段階ごと)、範囲と面を 1 度だけ作る surfaces/levelOf、袖が地山に届かない注意、探索の古い結果の消去。",
+ "constraints": "業務データ由来の派生物 (web/data, work) をコミットしない。根入れの仮想地表の体積 (JP7247407B1) と保全対象での絞り込み (JP7193273B2) は入れない。",
+ "acceptance": "pytest tests/test_synthetic.py (core / regress / variety 9件) と tests/ui_smoke.py が合格。新しいテスト 4 件は直す前のコードで失敗する。iRIC 比較の数値 (透過型 H14: 23,234 m3, 4,616 m2) が変わらない。",
+ "ownership": "主担当 (claude-opus-5-5)",
+ "lead": {
+  "agent": "claude",
+  "model": "claude-opus-5-5",
+  "origin": "anthropic"
+ },
+ "review": {
+  "reports": [
+   {
+    "path": ".ai/reports/review-variety.md",
+    "agent": "claude",
+    "model": "claude-opus-5-5",
+    "origin": "anthropic"
+   }
+  ]
+ }
+}
