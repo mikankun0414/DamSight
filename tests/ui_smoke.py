@@ -53,11 +53,17 @@ with sync_playwright() as p:
     print('closed', pg.evaluate('''() => { const r = window.DamSight.S.active.result; return {V: r.Vtrap, cap: r.capture, normal: r.Vnormal, warn: document.getElementById('rWarn').innerText}; }'''))
     pg.screenshot(path=f'{out}/ui_6_closed40.png')
     # おかしな入力: 計算を止め、CSV を押せなくする
+    pg.evaluate("document.querySelectorAll('details').forEach(d => d.open = true)")
     pg.fill('#oRain', '-5'); time.sleep(0.3)
     bad = pg.evaluate('''() => ({ box: !document.getElementById('errBox').hidden, csv: document.getElementById('bCsv').disabled, txt: document.getElementById('errBox').innerText })''')
     print('invalid', bad); assert bad['box'] and bad['csv']
     pg.fill('#oRain', '300'); time.sleep(0.3)
     assert pg.evaluate('document.getElementById("errBox").hidden')
+    pg.fill('#oRain', '300'); time.sleep(0.5)
+    pg.evaluate("document.querySelectorAll('details').forEach(d => d.open = false)")
+    pg.evaluate("document.getElementById('panel').scrollTop = 0")
+    pg.click('#resultBody i.q'); time.sleep(0.3)
+    pg.screenshot(path=f'{out}/ui_7_panel.png')
     print('\n'.join(logs[-20:]))
     assert not any('PAGEERROR' in l or l.startswith('error') for l in logs), logs
     b.close()

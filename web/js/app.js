@@ -512,7 +512,7 @@ function renderPanel() {
     const r = d.result, o = d.out, src = d.src;
     const [X, Y] = toXY(d.idx);
     $('damName').textContent = `堰堤 ${d.id}${d.kept ? '' : ' (編集中)'}`;
-    $('rVLabel').textContent = r.damType === 'open' ? '計画捕捉量 (透過型)' : r.removal ? '計画捕捉量 + 計画堆積量 (不透過型・除石あり)' : '計画捕捉量 (不透過型)';
+    $('rVLabel').textContent = 'ためられる量';
     $('rV').textContent = fmtV(r.Vtrap);
     $('rVd').textContent = fmtV(r.Vdam) + (r.open ? ' ⚠' : '');
     $('rE').textContent = r.Vdam > 0 && r.Vtrap > 0 ? fmt(r.efficiency, 1) + ' 倍' : '—';
@@ -592,8 +592,8 @@ function renderPanel() {
   // 比較表
   const tb = document.querySelector('#cmp tbody');
   tb.innerHTML = S.dams.filter((x) => x.result).map((x) => `<tr data-id="${x.id}" class="${x === S.active ? 'active' : ''}">
-    <td>${x.id}${x.kept ? '' : ' (編集中)'}</td><td>${TYPE_NAME[x.result.damType]}</td><td>${fmt(x.params.height, 1)}</td><td>${fmtV(x.result.Vtrap)}${x.result.truncated ? ' ⚠' : ''}</td>
-    <td>${fmtV(x.result.Vdam)}${x.result.open ? ' ⚠' : ''}</td><td>${x.result.Vtrap > 0 && x.result.Vdam > 0 ? fmt(x.result.efficiency, 1) : '—'}</td><td>${x.out.error ? '—' : fmtV(x.out.V)}</td></tr>`).join('');
+    <td>${x.id}${x.kept ? '' : '*'}</td><td>${x.result.damType === 'open' ? '透過' : '不透過'}</td><td>${fmt(x.params.height, 1)}</td><td>${fmt(x.result.Vtrap)}${x.result.truncated ? '⚠' : ''}</td>
+    <td>${fmt(x.result.Vdam)}${x.result.open ? '⚠' : ''}</td><td>${x.result.Vtrap > 0 && x.result.Vdam > 0 ? fmt(x.result.efficiency, 1) : '—'}</td><td>${x.out.error ? '—' : fmt(outV(x))}</td></tr>`).join('');
   tb.querySelectorAll('tr').forEach((tr) => tr.onclick = () => {
     const x = S.dams.find((y) => y.id === +tr.dataset.id);
     if (x) selectDam(x);
@@ -895,4 +895,14 @@ checkForm();
 renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); updateLabels(); });
 resize();
 loadIndex().catch((e) => { $('loading').textContent = '読み込みに失敗しました: ' + e.message; console.error(e); });
+// 「?」を押すと、その行の下に説明を出す (もう一度押すと消す)
+document.addEventListener('click', (e) => {
+  const q = e.target.closest('i.q'); if (!q) return;
+  e.preventDefault(); e.stopPropagation();
+  const host = q.closest('.row, .big > div, .kv2 > div') || q.parentElement;
+  const next = host.nextElementSibling;
+  if (next && next.classList.contains('qbox')) { next.remove(); q.classList.remove('on'); return; }
+  const box = document.createElement('div'); box.className = 'qbox'; box.textContent = q.dataset.h;
+  host.after(box); q.classList.add('on');
+}, true);
 window.DamSight = { S, placeDam, selectDam, runScan, setLayer, camera, controls }; // 確認・自動テスト用

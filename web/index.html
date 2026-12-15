@@ -18,133 +18,117 @@
     </header>
 
     <section>
-      <label class="row">対象範囲
-        <select id="dataset"></select>
-      </label>
-      <div id="dsinfo" class="note"></div>
-    </section>
-
-    <section>
-      <h2>表示</h2>
-      <div class="seg" id="layers"></div>
-      <div id="legend" class="legend"></div>
-      <label class="row">渓流とみなす集水面積
-        <span><input id="chThr" type="range" min="0.005" max="0.3" step="0.005" value="0.03"> <b id="chThrV"></b></span>
-      </label>
-      <div class="help">上流から水が集まる面積がこの値以上の場所を「渓流」(青い線) とみなします。小さくすると細い谷まで線が出ます。堰堤を置ける場所と、堆砂の長さの測り方が変わります。</div>
-      <label class="row">高さの強調
-        <span><input id="exag" type="range" min="1" max="3" step="0.1" value="1.3"> <b id="exagV"></b></span>
-      </label>
-      <div class="help">見た目だけ高さを何倍にするか。計算には影響しません。</div>
-    </section>
-
-    <section>
-      <h2>堰堤の条件</h2>
+      <div class="hint" id="hint">① 地図の<b>青い線 (渓流)</b> をクリック → そこに堰堤を置きます。<br>② 下で高さと型式を変えると、すぐ計算し直します。</div>
       <label class="row">有効高 H
         <span><input id="pH" type="range" min="2" max="30" step="0.5" value="10"> <b id="pHV"></b></span>
       </label>
-      <div class="help">堰堤を置いた地点の河床から天端 (てっぺん) までの高さ。高いほど多くためられますが、堤体も大きくなります。</div>
-      <label class="row">堰堤の型式
-        <select id="pType"><option value="closed">不透過型 (コンクリートの壁)</option><option value="open">透過型 (鋼製のスリットなど)</option></select></label>
-      <div class="help">指針 p.40 図-13。透過型は「いまの河床〜計画堆砂面」の全部が計画捕捉量。不透過型はふだんから「平常時堆砂勾配」までたまっている前提で、その上〜計画堆砂面の間だけが計画捕捉量です。</div>
-      <label class="row check" id="pRemRow"><span><input id="pRem" type="checkbox"> 除石 (土砂の取り除き) で「計画堆積量」も確保する (p.47)</span></label>
-      <label class="row">計画堆砂勾配 (現渓床勾配 ×)
-        <span><input id="pRatio" type="range" min="0.5" max="0.67" step="0.01" value="0.67"> <b id="pRatioV"></b></span>
-      </label>
-      <div class="help">大雨のときにたまる土砂の表面の傾き。いまの河床勾配に掛ける倍率で、指針では 1/2〜2/3 倍、ただし 1/6 (約16.7%) より急にはしません (p.40)。</div>
-      <label class="row" id="pNormRow">平常時堆砂勾配 (現渓床勾配 ×)<input id="pNorm" type="number" min="0" max="0.5" step="0.05" value="0.5"></label>
-      <div class="help" id="pNormHelp">ふだんの小さな出水でたまる土砂の表面の傾き。指針では現渓床勾配の 1/2 以下 (p.40)。</div>
-      <details>
-        <summary>詳しい条件</summary>
-        <label class="row">現渓床勾配を測る区間 (上流へ m)<input id="pWin" type="number" min="20" max="500" step="10" value="200"></label>
-        <label class="row">天端幅 (m)<input id="pB" type="number" min="1" max="10" step="0.5" value="3"></label>
-        <label class="row">上流のり 1:<input id="pUp" type="number" min="0" max="2" step="0.05" value="0.5"></label>
-        <label class="row">下流のり 1:<input id="pDn" type="number" min="0" max="2" step="0.05" value="0.2"></label>
-        <label class="row">探索の間隔 (m)<input id="pEvery" type="number" min="2" max="50" step="2" value="10"></label>
-      </details>
-    </section>
-
-    <section>
-      <h2>流出土砂量の条件 <span class="tag">仮の値は現地調査で置き換え</span></h2>
-      <div class="help">上流から1回の土石流で出てくる土砂の量 (計画流出土砂量) を、砂防基本計画策定指針 (土石流・流木対策編) の考え方で概算します。<br>
-        計画流出土砂量 = 「上流にある動きうる土砂」と「水が運べる土砂」の小さいほう。</div>
-      <label class="row">24時間雨量 (計画規模) mm<input id="oRain" type="number" min="10" max="1500" step="10" value="300"></label>
-      <div class="help">何年に一度の大雨を想定するか (例: 100年に一度) で決まる値。地域の確率雨量を入れます。</div>
-      <div class="sub2">渓床の土砂 (指針 式(2)(3)): B<sub>d</sub>×D<sub>e</sub>×渓流長 L<sub>dy11</sub>。渓流長は堰堤から「1次谷の最上流端」(青い線の上端) まで、支流も含めて測ります。</div>
-      <label class="row">渓床幅 B<sub>d</sub> の決め方
-        <select id="oBdMode"><option value="manual">入力する (現地調査の値)</option><option value="dem">LP地形から推定 (参考)</option></select></label>
-      <label class="row" id="oBdRow">渓床幅 B<sub>d</sub> (m)<input id="oBd" type="number" min="0.5" max="50" step="0.5" value="5"></label>
-      <div class="help">指針では B<sub>d</sub>・D<sub>e</sub> は「現地調査および近傍渓流の土石流時の洗掘状況などを参考に推定」(p.14)。「LP地形から推定」は、断面で渓岸の傾きが急に変わる所までを渓床とみなした目安で、変わり目が見つからない区間は、見つかった区間の平均幅で補います。</div>
-      <label class="row">侵食深 D<sub>e</sub> (m)<input id="oDe" type="number" min="0" max="10" step="0.1" value="1.0"></label>
-      <div class="help">指針に標準値はありません。過去の土石流の調査例では平均 0.7〜3.9 m (p.16)。</div>
-      <div class="sub2">0次谷・山腹の崩壊 (指針 式(4)(5)): 1次谷の最上流端から分水嶺までの長さ L<sub>dy12</sub> × B<sub>d</sub>×D<sub>e</sub></div>
-      <label class="row">崩壊土砂の扱い
-        <select id="oSlMode"><option value="zero">0次谷の式で推定</option><option value="survey">調査で推定した値を入れる</option><option value="none">入れない</option></select></label>
-      <label class="row" data-sl="zero">0次谷の B<sub>d</sub> (m)<input id="oZb" type="number" min="0.5" max="20" step="0.5" value="2"></label>
-      <label class="row" data-sl="zero">0次谷の D<sub>e</sub> (m)<input id="oZd" type="number" min="0" max="5" step="0.1" value="0.5"></label>
-      <label class="row" data-sl="zero">0次谷とみなす集水面積 (m²)<input id="oZa" type="number" min="100" max="20000" step="100" value="1000"></label>
-      <div class="help" data-sl="zero">青い線 (1次谷) にはならないが、この面積以上の水が集まる浅い谷筋を 0次谷とみなし、その長さと、各谷筋の最上端から分水嶺までの長さを足します (支渓も含む、p.17-18)。</div>
-      <label class="row" data-sl="survey">崩壊土砂量 (m³)<input id="oSv" type="number" min="0" step="100" value="0"></label>
-      <label class="row check"><span><input id="oMin" type="checkbox"> 計画基準点として 1,000 m³ の下限を使う (p.11)</span></label>
-      <div class="help">1,000 m³ の下限は計画基準点 (流域の出口) だけの決まりです。堰堤の地点 (補助基準点) では使わないので、ふつうは外したままにします。</div>
-      <details>
-        <summary>係数</summary>
-        <label class="row">空隙率 K<sub>v</sub><input id="oKv" type="number" min="0.1" max="0.6" step="0.05" value="0.4"></label>
-        <label class="row">内部摩擦角 φ (度)<input id="oPhi" type="number" min="20" max="45" step="1" value="35"></label>
-        <label class="row">礫の密度 σ (kg/m³)<input id="oSig" type="number" min="2000" max="3000" step="50" value="2600"></label>
-        <label class="row">泥水の密度 ρ (kg/m³)<input id="oRho" type="number" min="1000" max="1600" step="50" value="1200"></label>
-        <label class="row">容積濃度 C*<input id="oCs" type="number" min="0.4" max="0.7" step="0.01" value="0.6"></label>
-      </details>
+      <label class="row">型式
+        <select id="pType"><option value="closed">不透過型 (コンクリート)</option><option value="open">透過型 (スリット)</option></select></label>
+      <label class="row check" id="pRemRow"><span><input id="pRem" type="checkbox"> 除石する前提 <i class="q" data-h="除石 (たまった土砂の取り除き) で、ふだんたまる分の空きも確保する場合 (指針 p.47)。">?</i></span></label>
     </section>
 
     <div id="errBox" class="errbox" hidden></div>
 
     <section id="result">
-      <h2>計算結果 <span id="damName" class="tag"></span></h2>
-      <div id="hint" class="hint">3D 地図の渓流 (青い線) の近くをクリックすると、そこに堰堤を置きます。</div>
+      <h2>結果 <span id="damName" class="tag"></span></h2>
       <div id="resultBody" hidden>
         <div class="big">
-          <div><span id="rVLabel">捕捉土砂量</span><b id="rV"></b></div>
-          <div><span>概算堤体積</span><b id="rVd"></b></div>
-          <div><span>捕捉効率 (土砂量÷堤体積)</span><b id="rE"></b></div>
-          <div class="out"><span>計画流出土砂量 (上流から来る量)</span><b id="rOut"></b></div>
-          <div class="out"><span>堰堤でためられる量</span><b id="rCap"></b></div>
-          <div class="out"><span>下流へ流れ出る量</span><b id="rPass"></b></div>
+          <div><span id="rVLabel">ためられる量</span><b id="rV"></b></div>
+          <div class="out"><span>上流から来る量 <i class="q" data-h="計画流出土砂量。1回の土石流で上流から出てくる土砂の量 (指針の式で概算)。条件は下の「流出土砂量の条件」。">?</i></span><b id="rOut"></b></div>
+          <div class="out"><span>下流へ出る量</span><b id="rPass"></b></div>
         </div>
         <div class="fillbar"><div id="fillBar"></div><span id="fillTxt"></span></div>
-        <label class="row">土砂の流入 (3D表示)
+        <label class="row">たまる様子 (3D)
           <span><input id="prog" type="range" min="0" max="100" step="1" value="100"> <b id="progV"></b> <button id="bPlay">▶</button></span>
         </label>
-        <div class="help">0% から動かすと、流れてきた土砂が堰堤の裏にたまっていく様子を3Dで見られます。濃い色 = たまった土砂、うすい青 = まだ空いている容量、灰色 = 不透過型でふだんからたまっている平常時の堆砂。</div>
         <div id="rWarn" class="errbox" hidden></div>
-        <table class="kv" id="oTable"></table>
-        <table class="kv" id="rTable"></table>
+        <div class="kv2">
+          <div><span>堤体積 (概算)</span><b id="rVd"></b></div>
+          <div><span>効率 (ためる量÷堤体積) <i class="q" data-h="同じコンクリート量でどれだけためられるか。大きいほど効率のよい場所。">?</i></span><b id="rE"></b></div>
+          <div><span>そのうち実際にたまる量</span><b id="rCap"></b></div>
+        </div>
         <div class="btns">
           <button id="bUp">▲ 上流へ</button>
           <button id="bDown">▼ 下流へ</button>
-          <button id="bScan" class="primary">この渓流で最適位置を探す</button>
-        </div>
-        <label class="row check"><span><input id="srcOn" type="checkbox"> <b>土砂の出どころを表示</b></span></label>
-        <div id="srcBox" hidden>
-          <div class="help">堰堤より上流で水が流れ込む範囲 (集水域) を色分けします。地図の上にマウスを置くと、そこから堰堤までの流れの道筋を線で示します。</div>
-          <table class="kv" id="srcTable"></table>
+          <button id="bScan" class="primary">いちばん良い位置を探す</button>
         </div>
         <div class="btns">
           <button id="bAdd">＋ 比較に残す</button>
-          <button id="bDel">この堰堤を消す</button>
+          <button id="bDel">消す</button>
         </div>
+        <label class="row check"><span><input id="srcOn" type="checkbox"> 土砂の出どころを色分け <i class="q" data-h="堰堤に流れ込む範囲を色分けします。地図にマウスを置くと、そこから堰堤までの流れを線で示します。">?</i></span></label>
+        <div id="srcBox" hidden><table class="kv" id="srcTable"></table></div>
+        <details>
+          <summary>計算の内訳</summary>
+          <table class="kv" id="rTable"></table>
+          <table class="kv" id="oTable"></table>
+        </details>
       </div>
     </section>
 
     <section>
       <h2>比較</h2>
-      <table id="cmp" class="cmp"><thead><tr><th>#</th><th>型式</th><th>H</th><th>土砂量</th><th>堤体積</th><th>効率</th><th>流出量</th></tr></thead><tbody></tbody></table>
+      <table id="cmp" class="cmp"><thead><tr><th>#</th><th>型式</th><th>H m</th><th>ためる m³</th><th>堤体 m³</th><th>効率</th><th>来る m³</th></tr></thead><tbody></tbody></table>
+      <div class="note">* = 編集中。⚠ = データの端で切れている・谷が閉じていない。</div>
       <div class="btns"><button id="bCsv">CSV で保存</button></div>
     </section>
 
+    <section>
+      <h2>地図</h2>
+      <div class="seg" id="layers"></div>
+      <div id="legend" class="legend"></div>
+      <details>
+        <summary>地図の表示の設定</summary>
+        <label class="row">対象範囲 <select id="dataset"></select></label>
+        <div id="dsinfo" class="note"></div>
+        <label class="row"><span>渓流の細かさ <i class="q" data-h="この面積以上の水が集まる所を渓流 (青い線) とみなします。小さくすると細い谷まで線が出ます。">?</i></span>
+          <span><input id="chThr" type="range" min="0.005" max="0.3" step="0.005" value="0.03"> <b id="chThrV"></b></span>
+        </label>
+        <label class="row">高さの強調 (見た目だけ)
+          <span><input id="exag" type="range" min="1" max="3" step="0.1" value="1.3"> <b id="exagV"></b></span>
+        </label>
+      </details>
+
+      <details>
+        <summary>堰堤の詳しい条件</summary>
+        <label class="row"><span>計画堆砂勾配 ×現渓床 <i class="q" data-h="大雨のときにたまる土砂の表面の傾き。いまの河床勾配の 1/2〜2/3 倍、上限 1/6 (指針 p.40)。">?</i></span>
+          <span><input id="pRatio" type="range" min="0.5" max="0.67" step="0.01" value="0.67"> <b id="pRatioV"></b></span>
+        </label>
+        <label class="row" id="pNormRow"><span>平常時堆砂勾配 ×現渓床 <i class="q" data-h="不透過型で、ふだんからたまっている土砂の表面の傾き。現渓床の 1/2 以下 (p.40)。この上〜計画の面の間がためられる量。">?</i></span><input id="pNorm" type="number" min="0" max="0.5" step="0.05" value="0.5"></label>
+        <span id="pNormHelp"></span>
+        <label class="row">勾配を測る区間 (上流 m)<input id="pWin" type="number" min="20" max="500" step="10" value="200"></label>
+        <label class="row">天端幅 (m)<input id="pB" type="number" min="1" max="10" step="0.5" value="3"></label>
+        <label class="row">上流のり 1:<input id="pUp" type="number" min="0" max="2" step="0.05" value="0.5"></label>
+        <label class="row">下流のり 1:<input id="pDn" type="number" min="0" max="2" step="0.05" value="0.2"></label>
+        <label class="row">探す間隔 (m)<input id="pEvery" type="number" min="2" max="50" step="2" value="10"></label>
+      </details>
+
+      <details>
+        <summary>流出土砂量の条件 <span class="tag">仮の値</span></summary>
+        <div class="note">来る量 = 「上流で動きうる土砂」と「水が運べる土砂」の小さいほう (指針の考え方)。仮の値は現地調査の値に置き換えてください。</div>
+        <label class="row">24時間雨量 (mm)<input id="oRain" type="number" min="10" max="1500" step="10" value="300"></label>
+        <label class="row"><span>渓床幅 B<sub>d</sub> <i class="q" data-h="指針では現地調査で決めます (p.14)。「LPから推定」は地形からの目安です。">?</i></span>
+          <select id="oBdMode"><option value="manual">入力する</option><option value="dem">LPから推定 (参考)</option></select></label>
+        <label class="row" id="oBdRow">　B<sub>d</sub> (m)<input id="oBd" type="number" min="0.5" max="50" step="0.5" value="5"></label>
+        <label class="row"><span>侵食深 D<sub>e</sub> (m) <i class="q" data-h="標準値はありません。調査例では 0.7〜3.9 m (p.16)。">?</i></span><input id="oDe" type="number" min="0" max="10" step="0.1" value="1.0"></label>
+        <label class="row"><span>0次谷・崩壊の土砂 <i class="q" data-h="渓流 (青い線) の上端より上の浅い谷筋の土砂 (指針 式(4)(5))。">?</i></span>
+          <select id="oSlMode"><option value="zero">0次谷の式</option><option value="survey">調査値を入れる</option><option value="none">入れない</option></select></label>
+        <label class="row" data-sl="zero">　0次谷の B<sub>d</sub> (m)<input id="oZb" type="number" min="0.5" max="20" step="0.5" value="2"></label>
+        <label class="row" data-sl="zero">　0次谷の D<sub>e</sub> (m)<input id="oZd" type="number" min="0" max="5" step="0.1" value="0.5"></label>
+        <label class="row" data-sl="zero">　0次谷とみなす集水 (m²)<input id="oZa" type="number" min="100" max="20000" step="100" value="1000"></label>
+        <label class="row" data-sl="survey">　崩壊土砂量 (m³)<input id="oSv" type="number" min="0" step="100" value="0"></label>
+        <label class="row check"><span><input id="oMin" type="checkbox"> 1,000 m³ の下限を使う <i class="q" data-h="流域の出口 (計画基準点) だけの決まり。堰堤の地点ではふつう使いません (p.11)。">?</i></span></label>
+        <div class="sub2">係数</div>
+        <label class="row">空隙率 K<sub>v</sub><input id="oKv" type="number" min="0.1" max="0.6" step="0.05" value="0.4"></label>
+        <label class="row">内部摩擦角 φ (度)<input id="oPhi" type="number" min="20" max="45" step="1" value="35"></label>
+        <label class="row">礫の密度 σ<input id="oSig" type="number" min="2000" max="3000" step="50" value="2600"></label>
+        <label class="row">泥水の密度 ρ<input id="oRho" type="number" min="1000" max="1600" step="50" value="1200"></label>
+        <label class="row">容積濃度 C*<input id="oCs" type="number" min="0.4" max="0.7" step="0.01" value="0.6"></label>
+      </details>
+    </section>
+
     <footer class="note">
-      計算方法: 堰堤の天端から上流へ「計画堆砂勾配」の面を伸ばし、いまの地形との差を積み上げた体積です (不透過型は平常時堆砂面との差)。考え方は 国総研資料 第904号 砂防基本計画策定指針 (土石流・流木対策編) 解説 (H28) によります。
-      堤体積は堤軸 (流れに直角) の谷断面と台形断面からの概算です。設計根拠に使う前に、基準に合わせた確認が必要です。
+      レベル1の幾何計算 (天端から計画堆砂勾配の面を伸ばし、地形との差を足した体積)。考え方は 国総研資料 第904号 (H28)。設計に使う前に基準での確認が必要です。
     </footer>
   </aside>
 
