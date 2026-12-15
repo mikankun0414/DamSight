@@ -34,13 +34,13 @@ test('不透過型と部分透過型: 平常時堆砂面の始まる高さが違
   assert.ok(near(allPerm.capture, open.capture, 0.01));
 });
 
-test('たまる様子の表: ふだんの土砂は河床から、土石流は平常時堆砂面の上にたまる', () => {
+test('たまる様子の表: ふだんの土砂も土石流も上流から来る。土石流は平常時堆砂面の上にたまる', () => {
   const p = { height: 10, ratio: 0.67, damType: 'partial', permHeight: 5 };
   const r = evalDam(ctx, damB, p);
   const tn = fillTable(ctx, damB, p, 12, 'normal');
   const td = fillTable(ctx, damB, p, 12, 'debris');
   assert.equal(tn.mode, 'normal');
-  assert.equal(td.mode, 'grad');
+  assert.equal(td.mode, 'onNormal');
   const last = (t) => t.vs[t.vs.length - 1];
   // 表のおわり = 計算結果 (同じ面から数えるので一致する)
   assert.ok(near(last(tn), r.Vnormal, 1e-9), `ふだん ${last(tn)} vs ${r.Vnormal}`);
@@ -48,11 +48,23 @@ test('たまる様子の表: ふだんの土砂は河床から、土石流は平
   assert.ok(near(r.capture, r.Vfull - r.Vnormal, 1e-9), '計画捕捉量 = 計画堆砂面まで − 平常時堆砂面まで');
   // どちらも単調に増える
   for (const t of [tn, td]) for (let k = 1; k < t.vs.length; k++) assert.ok(t.vs[k] >= t.vs[k - 1] - 1e-6);
-  // ふだんの土砂は高さ (河床から) の 3 乗で増える: 半分の高さで 1/8
-  assert.ok(near(tn.vs[6], last(tn) / 8, 0.15), `${tn.vs[6]} vs ${last(tn) / 8}`);
+  // 上流から来る: 途中の段階では、たまった所のいちばん下流の端が堰堤から離れていて、進むほど堰堤に近づく
+  for (const [mode, opt] of [['normal', p], ['onNormal', p], ['onBed', { ...p, damType: 'open' }]]) {
+    let prevNear = Infinity, prevFar = 0;
+    for (const t of [0.2, 0.4, 0.6, 0.8, 1]) {
+      const f = fillSurface(ctx, damB, opt, mode, t);
+      const dist = Array.from(f.cells, (i) => (350 - Math.floor(i / W)) * CELL);
+      const nearest = Math.min(...dist), farthest = Math.max(...dist);
+      if (t <= 0.4) assert.ok(nearest >= 30, `${mode} t=${t}: 堰堤から ${nearest} m の所にもうたまっている`);
+      assert.ok(nearest <= prevNear + 1e-9, `${mode} t=${t}: 先端が上流へ戻った`);
+      assert.ok(farthest >= prevFar - 2 * CELL, `${mode} t=${t}: 上流の端が下がった`);
+      prevNear = nearest; prevFar = farthest;
+    }
+    assert.ok(prevNear <= 2 * CELL, `${mode}: 最後に堰堤まで届いていない (${prevNear} m)`);
+  }
   // 除石ありは河床から計画堆砂面まで
   const tr = fillTable(ctx, damB, { ...p, removal: true }, 12, 'debris');
-  assert.equal(tr.mode, 'height');
+  assert.equal(tr.mode, 'onBed');
 });
 
 test('たまる様子: あとの段階は前の段階の土砂をすべて覆う (途中で浮いた堆砂が出ない)', () => {
@@ -71,13 +83,13 @@ test('たまる様子: あとの段階は前の段階の土砂をすべて覆う
     return z0;
   }, 2000);
   const cases = [
-    [ctx, { height: 10, ratio: 0.67, damType: 'closed' }, 'grad'],
-    [ctx, { height: 10, ratio: 0.67, damType: 'partial', permHeight: 5 }, 'grad'],
+    [ctx, { height: 10, ratio: 0.67, damType: 'closed' }, 'onNormal'],
+    [ctx, { height: 10, ratio: 0.67, damType: 'partial', permHeight: 5 }, 'onNormal'],
     [ctx, { height: 10, ratio: 0.67, damType: 'closed' }, 'normal'],
-    [ctx, { height: 10, ratio: 0.5, damType: 'open' }, 'height'],
-    [ctx2, { height: 10, ratio: 0.67, damType: 'closed' }, 'grad'],
+    [ctx, { height: 10, ratio: 0.5, damType: 'open' }, 'onBed'],
+    [ctx2, { height: 10, ratio: 0.67, damType: 'closed' }, 'onNormal'],
     [ctx2, { height: 10, ratio: 0.67, damType: 'closed' }, 'normal'],
-    [ctx2, { height: 10, ratio: 0.67, damType: 'open' }, 'height'],
+    [ctx2, { height: 10, ratio: 0.67, damType: 'open' }, 'onBed'],
   ];
   for (const [cx_, p, mode] of cases) {
     const name = `${cx_ === ctx ? 'V字谷' : '水路つき'} ${p.damType} ${mode}`;
@@ -126,21 +138,19 @@ test('上流の堰堤: 計画堆砂面は越えるが平常時堆砂面は越え
   assert.equal(behind(r.normalCells), 0, '平常時の堆砂が A の先にある');
   assert.ok(behind(r.cells) > 0, '計画堆砂面は A を越えるので、その先にも入る');
   assert.ok(near(r.capture, r.Vfull - r.Vnormal, 1e-9));
-  // 途中の段階も、その段階の面が A を越えるまでは A の先に入れない。表は単調に増え、あとの段階は前を覆う
-  for (const [opt, mode] of [[{ ...p, barriers: [wallA] }, 'grad'], [{ ...p, barriers: [wallA] }, 'normal'], [{ ...p, damType: 'open', barriers: [wallA] }, 'height']]) {
+  // 途中の段階: ふだんの土砂は A を越えないので、どの段階も A の先に入れない。
+  // 土石流は計画堆砂面が A を越えるので、上流 (A の先) から来てたまる。表は単調に増え、あとの段階は前を覆う
+  for (const [opt, mode] of [[{ ...p, barriers: [wallA] }, 'onNormal'], [{ ...p, barriers: [wallA] }, 'normal'], [{ ...p, damType: 'open', barriers: [wallA] }, 'onBed']]) {
     let prev = null;
     for (const t of [0.2, 0.4, 0.6, 0.8, 0.9, 0.95, 1]) {
       const f = fillSurface(ctx, damB, opt, mode, t);
       const top = new Map();
       for (let k = 0; k < f.cells.length; k++) top.set(f.cells[k], ctx.z[f.cells[k]] + f.depths[k]);
       if (prev) for (const [i, v] of prev) assert.ok(top.has(i) && top.get(i) >= v - 1e-6, `${mode} t=${t} セル ${i}`);
-      // 堰堤の位置の面 f.anchor から上流 100 m で A の上端 (16 m) を越えていなければ、A の先は空
-      const planeAtA = mode === 'normal' ? f.anchor + g * 100 : f.anchor + S * 0.67 * 100;
-      const zbB = ctx.z[damB];
-      if (planeAtA - zbB <= 16 - 1e-6) assert.equal(behind(f.cells), 0, `${mode} t=${t}: 面が A を越えていないのに A の先にたまった`);
+      if (mode === 'normal') assert.equal(behind(f.cells), 0, `t=${t}: ふだんの土砂が A の先にたまった`);
       prev = top;
     }
-    const tb = fillTable(ctx, damB, opt, 12, mode === 'height' ? 'debris' : mode === 'normal' ? 'normal' : 'debris');
+    const tb = fillTable(ctx, damB, opt, 12, mode === 'normal' ? 'normal' : 'debris');
     for (let k = 1; k < tb.vs.length; k++) assert.ok(tb.vs[k] >= tb.vs[k - 1] - 1e-6, `${mode} 表が減った`);
   }
 });

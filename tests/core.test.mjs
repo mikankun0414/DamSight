@@ -78,11 +78,14 @@ test('土石流濃度と流出補正率が式どおり', () => {
   assert.equal(outflowCorrection(1000), 0.1);
 });
 
-test('たまる高さ: V字谷では体積が高さの3乗に比例', () => {
+test('たまる様子: 上流から流れてきて、先端が堰堤へ進む (V字谷の理論どおり)', () => {
+  // 先端 l_f = L(1 − t) より上流は計画堆砂面まで、先端の前は勾配 sf の斜面 (sf = max(0.6, 2 S))。V字谷では
+  //   V(t) = (H t)^3 / (3K) × (1/(S − ip) + 1/(sf − S)) = 満杯 × t^3 × (1 + (S − ip)/(sf − S))
   const t = fillTable(ctx, dam, { height: 10, ratio: 0.5, damType: 'open' });
+  assert.equal(t.mode, 'onBed');
   const Vfull = t.vs[t.vs.length - 1];
-  const x = fillParam(t, Vfull / 8); // 1/8 の体積なら高さは半分
-  assert.equal(t.mode, 'height');
+  const ip = S * 0.5, sf = Math.max(0.6, 2 * S);
+  const x = fillParam(t, Vfull * 0.5 ** 3 * (1 + (S - ip) / (sf - S)));
   assert.ok(Math.abs(x - 0.5) < 0.03, `t=${x}`);
 });
 

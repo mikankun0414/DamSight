@@ -495,7 +495,7 @@ function surfaces(ctx, P) {
       needP[k] = m[0]; needN[k] = m[1];
     }
   }
-  P.surf = { got, Pf, Nf, needP, needN, maxL, truncated };
+  P.surf = { got, L: gotL, Pf, Nf, needP, needN, maxL, truncated };
   return P.surf;
 }
 
@@ -504,36 +504,49 @@ function surfaces(ctx, P) {
  *  kind 'planned': 計画堆砂勾配の面 (堰堤の位置で anchor) と地面の間
  *  kind 'normal' : 平常時堆砂勾配の面 (堰堤の位置で anchor) と地面の間
  *  kind 'grad'   : 計画堆砂勾配の面 (堰堤の位置で anchor) と、平常時堆砂面 (いちばん高いとき) の間
+ * front > 0 (たまる途中の表示): 土砂は上流から流れてきて、先端が堰堤へ向かって進む。
+ *   面の距離 le (= (面 − 堰堤の位置の面) ÷ 勾配) が先端より上流のセルは面まで、
+ *   先端より下流は先端から急な勾配 (前置斜面) で下がる。
+ * 返り値の maxLe: 数えたセルのうち、いちばん上流の le (先端の出発点)
  */
-function levelOf(ctx, P, kind, anchor, keepCells) {
+function levelOf(ctx, P, kind, anchor, keepCells, front = 0) {
   const S = surfaces(ctx, P);
-  const { got, Pf, Nf, needP, needN } = S;
+  const { got, L, Pf, Nf, needP, needN } = S;
   const z = ctx.z, area = ctx.cell * ctx.cell;
   const dropP = P.crest - anchor, dropN = P.nAnchor - anchor;
-  let V = 0, A = 0, maxD = 0;
+  const g = kind === 'normal' ? P.inorm : P.ip;
+  const A0 = kind === 'normal' ? P.nAnchor : P.crest;
+  const fall = front > 0 ? frontSlope(P) - g : 0; // 先端より下流で、面から下がる割合
+  let V = 0, A = 0, maxD = 0, maxLe = 0;
   const cells = [], depths = [];
   for (let k = 0; k < got.length; k++) {
     const i = got[k];
-    let top, bot = z[i];
+    let fin, top, bot = z[i];
     if (kind === 'normal') {
       if (!(anchor > needN[k])) continue; // 平常時の面が手前の堤体を越えていない
-      top = Nf[k] - dropN;
+      fin = Nf[k]; top = fin - dropN;
     } else {
       if (!(anchor > needP[k])) continue;
-      top = Pf[k] - dropP;
+      fin = Pf[k]; top = fin - dropP;
       if (kind === 'grad' && P.nAnchor > needN[k] && Nf[k] > bot) bot = Nf[k];
     }
+    const le = g > 1e-6 ? Math.max(0, (fin - A0) / g) : L[k];
+    if (front > 0 && le < front) top -= fall * (front - le);
     const dz = top - bot;
     if (!(dz > 0)) continue;
     V += dz * area; A += area;
     if (dz > maxD) maxD = dz;
+    if (le > maxLe) maxLe = le;
     if (keepCells) { cells.push(i); depths.push(top - z[i]); }
   }
   return {
-    V, A, maxD, maxL: S.maxL, truncated: S.truncated,
+    V, A, maxD, maxLe, maxL: S.maxL, truncated: S.truncated,
     cells: keepCells ? Int32Array.from(cells) : null, depths: keepCells ? Float32Array.from(depths) : null,
   };
 }
+
+/** 土砂の先端 (前置斜面) の勾配。河床より急にして、先端の前に土砂が薄く伸びないようにする */
+const frontSlope = (P) => Math.max(0.6, 2 * P.i0);
 
 /** 堰堤ごとの共通の下ごしらえ (堤軸・壁・上流の渓流・ほかの堰堤の堤体) */
 function prepare(ctx, dam, p) {
@@ -624,17 +637,17 @@ export function evalDam(ctx, dam, opt = {}) {
 
 /**
  * 土砂がたまる様子 (表示用)。段階 t (0〜1) ごとの体積の表を作り、流入量からその段階を逆算する。
- * どの段階も「低い所から水位が上がるように」たまる (面を下から持ち上げる)。
- *  phase 'normal' (ふだんの土砂): 平常時堆砂勾配の面を、堰堤の位置で 河床→平常時堆砂面 と持ち上げる
+ * どの段階も、土砂は上流から流れてきて、先端が堰堤へ向かって進みながらたまる
+ * (先端より上流は最後の面まで、先端の前は急な斜面。t=0 で上流のはし、t=1 で堰堤に着く)。
+ *  phase 'normal' (ふだんの土砂): 平常時堆砂面まで (mode 'normal')
  *  phase 'debris' (土石流):
- *    - 透過型・除石あり ('height'): 計画堆砂勾配の面を、堰堤の位置で 河床→天端 と持ち上げる
- *    - 不透過型・部分透過型 (除石なし) ('grad'): 平常時堆砂面の上で、計画堆砂面を下げた面を持ち上げる。
- *      平常時堆砂面の上流端の くぼみ (いちばん厚くたまる所) から積もり始め、最後に計画堆砂面になる
+ *    - 不透過型・部分透過型 (除石なし): 平常時堆砂面の上に、計画堆砂面まで (mode 'onNormal')
+ *    - 透過型・除石あり: 河床の上に、計画堆砂面まで (mode 'onBed')
  */
 export function fillTable(ctx, dam, opt = {}, levels = 24, phase = 'debris') {
   const p = { ...DEFAULTS, ...opt };
   const P = prepare(ctx, dam, p);
-  const mode = phase === 'normal' ? 'normal' : p.damType !== 'open' && !p.removal ? 'grad' : 'height';
+  const mode = phase === 'normal' ? 'normal' : p.damType !== 'open' && !p.removal ? 'onNormal' : 'onBed';
   const xs = [0], vs = [0];
   for (let k = 1; k <= levels; k++) {
     const t = k / levels;
@@ -644,23 +657,21 @@ export function fillTable(ctx, dam, opt = {}, levels = 24, phase = 'debris') {
   return { mode, xs, vs, p };
 }
 
+const KIND = { normal: 'normal', onNormal: 'grad', onBed: 'planned' };
+
 function fillAt(ctx, P, mode, t, keep) {
-  const { zb, crest, nAnchor } = P;
-  let res, anchor;
-  if (mode === 'grad') {
-    // 計画堆砂面と平常時堆砂面の差のいちばん大きい所 (= 下げる量)
-    if (P.gradDrop === undefined) P.gradDrop = levelOf(ctx, P, 'grad', crest, false).maxD;
-    anchor = crest - P.gradDrop * (1 - t);
-    res = levelOf(ctx, P, 'grad', anchor, keep);
-    anchor = Math.max(anchor, nAnchor);
-  } else if (mode === 'normal') {
-    anchor = zb + (nAnchor - zb) * t;
-    res = levelOf(ctx, P, 'normal', anchor, keep);
-  } else {
-    anchor = zb + (crest - zb) * t;
-    res = levelOf(ctx, P, 'planned', anchor, keep);
-  }
-  res.anchor = anchor; // 堰堤の位置での面の高さ (表示用)
+  const kind = KIND[mode] || 'planned';
+  const A0 = kind === 'normal' ? P.nAnchor : P.crest;
+  // 先端の出発点 = 堆砂のいちばん上流のはし
+  if (!P.lEnd) P.lEnd = {};
+  if (P.lEnd[kind] === undefined) P.lEnd[kind] = levelOf(ctx, P, kind, A0, false).maxLe;
+  const front = P.lEnd[kind] * (1 - t);
+  const res = levelOf(ctx, P, kind, A0, keep, front);
+  // 堰堤の位置の面の高さ (表示用)。先端がまだ堰堤に着いていなければ河床 (= 堰堤のセルは描かない)
+  const g = kind === 'normal' ? P.inorm : P.ip;
+  const atDam = A0 - (front > 0 ? (frontSlope(P) - g) * front : 0);
+  const base = kind === 'grad' ? P.nAnchor : P.zb;
+  res.anchor = atDam > base + 1e-6 ? atDam : P.zb;
   return res;
 }
 

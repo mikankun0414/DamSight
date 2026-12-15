@@ -487,15 +487,16 @@ function progText(d) {
   if (!d || !d.result) return [short, ''];
   const r = d.result, st = stageOf(d, prog);
   if (st.normal !== null && st.normal < 1) {
-    return [short, `① ふだんの土砂 (灰色) が河床からたまる … 平常時堆砂面までの ${fmt(st.normal * 100)}% (${fmtV(r.Vnormal * st.normal)})`];
+    return [short, `① ふだんの土砂 (灰色) が上流から運ばれてきて、堰堤へ向かってたまる … 平常時堆砂面までの ${fmt(st.normal * 100)}% (${fmtV(r.Vnormal * st.normal)})`];
   }
-  const Vin = debrisVin(d, st.debris), V = inflowOf(d), head = d.ntable ? '② 土石流の土砂 (だいだい色) が' + (r.damType === 'partial' ? 'ふだんの土砂の上' : '平常時堆砂面の上') + 'にたまる' : '土石流の土砂 (だいだい色) が河床からたまる';
+  const Vin = debrisVin(d, st.debris), V = inflowOf(d), head = '土石流の土砂 (だいだい色) が上流から流れてきて、' + (d.ntable ? (r.damType === 'partial' ? 'ふだんの土砂の上' : '平常時堆砂面の上') + 'に' : '') + '堰堤へ向かってたまる';
+  const headN = (d.ntable ? '② ' : '') + head;
   if (st.debris >= 1 && V > r.Vtrap && r.Vtrap > 0) return [short, `${d.ntable ? '② ' : ''}満砂。とめるのは ${fmtV(r.Vtrap)}、あふれた ${fmtV(V - r.Vtrap)} は下流へ`];
-  return [short, `${head} … ${fmtV(Vin)}` + (V > 0 ? ` / とまる量 ${fmtV(Math.min(V, r.Vtrap))}` : '')];
+  return [short, `${headN} … ${fmtV(Vin)}` + (V > 0 ? ` / とまる量 ${fmtV(Math.min(V, r.Vtrap))}` : '')];
 }
 function showProg(d) { const [a, b] = progText(d); $('progV').textContent = a; $('progHelp').textContent = b; }
 
-// たまる様子: ふだんの土砂 (灰色) → 土石流の土砂 (だいだい色) の順に、下から積み上げて描く
+// たまる様子: ふだんの土砂 (灰色) → 土石流の土砂 (だいだい色) の順に。どちらも上流から流れてきて、堰堤へ向かってたまる
 function updateFill(d) {
   for (const k of ['fill', 'normal']) { disposeObj(d[k]); d[k] = null; }
   if (!d.result) return;
@@ -848,12 +849,7 @@ function renderPanel() {
     $('fillBar').style.width = fillPct + '%';
     if (!(r.Vtrap > 0)) $('fillTxt').textContent = 'ためられる容量がありません';
     else if (V >= r.Vtrap) $('fillTxt').textContent = `満砂 (容量の ${fmt(100 * V / r.Vtrap)}% の土砂が来る → あふれた分は下流へ)`;
-    else {
-      const t = fillParam(d.table, V);
-      $('fillTxt').textContent = d.table.mode === 'height'
-        ? `容量の ${fmt(fillPct)}% までたまる (堰堤の所で高さ 約 ${fmt(r.height * t, 1)} m / H ${fmt(r.height, 1)} m)`
-        : `容量の ${fmt(fillPct)}% までたまる (平常時の堆砂面の上のくぼみから積もる)`;
-    }
+    else $('fillTxt').textContent = `容量の ${fmt(fillPct)}% までたまる (上流から流れてきて、堰堤の手前で止まる)`;
     if (!o.error) {
       const oo = o.o;
       const bdRow = oo.bdMode === 'dem'
