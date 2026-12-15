@@ -171,31 +171,55 @@ test('K_f2 の両端と、おかしな入力をはじく [Fable 15/16/17, Astra 
   }
 });
 
-test('L 字に曲がった V 字谷: 渓流沿いの距離で引いた面との差が小さい [Grok 再レビュー 中1]', () => {
-  // 堰堤から北へ 40 m 進み、そこから東へ曲がる渓流。標高 = 渓流沿いの距離 s の河床 + 側壁 (渓流までの距離 × K)
-  const W = 260, H = 200, CELLm = CELL, r0 = 180, c0 = 40, bend = 20; // 折れは 20 セル (40 m) 上流
-  const near = (r, c) => { // 渓流 (折れ線) までの距離と、その点の沿川距離 (m)
-    const a = [Math.max(r, r0 - bend), c0]; // 縦の区間 (列 c0、下端〜行 r0-bend。堰堤より下流は s が負)
-    const da = Math.hypot(r - a[0], c - a[1]), sa = (r0 - a[0]) * CELLm;
-    const rb = r0 - bend, cb = Math.max(c, c0); // 横の区間 (行 rb、列 c0〜)
-    const db = Math.hypot(r - rb, c - cb), sb = (bend + (cb - c0)) * CELLm;
-    return da <= db ? [da * CELLm, sa] : [db * CELLm, sb];
-  };
-  const f = (r, c) => { const [d, s] = near(r, c); return 300 + S * s + K * d; };
+test('曲がった V 字谷 (半径 60 m で 90° 曲がる): 渓流沿いの距離で引いた面と合う [Grok 再レビュー 中1]', () => {
+  // 渓流: 堰堤から北へ 20 m、半径 60 m の円弧で東へ曲がり、その先は東へまっすぐ。
+  // 標高 = 300 + S × 沿川距離 s + K × 渓流までの距離。堰堤より下流は南へ (s が負)
+  const W = 260, H = 220, r0 = 200, c0 = 40, R = 30; // R はセル (60 m)
+  const pts = []; // [行, 列, s(m)]
+  for (let t = -60; t <= 10; t += 0.5) pts.push([r0 - t, c0, t * CELL]);
+  const cr = r0 - 10, cc0 = c0 + R; // 円弧の中心
+  for (let a = 0; a <= Math.PI / 2; a += 0.5 / R) pts.push([cr - R * Math.sin(a), cc0 - R * Math.cos(a), (10 + R * a) * CELL]);
+  const s0 = (10 + R * Math.PI / 2) * CELL;
+  for (let t = 0.5; t <= 200; t += 0.5) pts.push([cr - R, cc0 + t, s0 + t * CELL]);
+  const near = new Float64Array(W * H * 2);
+  for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) {
+    let bd = Infinity, bs = 0;
+    for (const [pr, pc, ps] of pts) { const d = (pr - r) ** 2 + (pc - c) ** 2; if (d < bd) { bd = d; bs = ps; } }
+    near[(r * W + c) * 2] = Math.sqrt(bd) * CELL; near[(r * W + c) * 2 + 1] = bs;
+  }
+  const f = (r, c) => 300 + S * near[(r * W + c) * 2 + 1] + K * near[(r * W + c) * 2];
   const ctx = terrain(W, H, CELL, f, 2000);
-  const dam = r0 * W + c0;
-  const Hd = 10, ratio = 0.5;
+  const dam = r0 * W + c0, Hd = 10, ratio = 0.5;
   const res = evalDam(ctx, dam, { height: Hd, ratio, damType: 'open' });
-  // 参照: 堤軸より上流 (行 < r0) で、渓流沿いの距離で引いた面より低いセルの体積
+  // 参照: 堤軸より上流で、渓流沿いの距離 s の面より低いセルの体積
   const g = S * ratio, crest = f(r0, c0) + Hd;
   let Vref = 0;
   for (let r = 0; r < r0; r++) for (let c = 0; c < W; c++) {
-    const [, s] = near(r, c); const d = crest + g * s - f(r, c);
+    const d = crest + g * near[(r * W + c) * 2 + 1] - f(r, c);
     if (d > 0) Vref += d * CELL * CELL;
   }
+  // 参照は「谷を横には水平」とした面。計算は、面がどの向きにも勾配 g を超えないようにならすので、
+  // 曲がりの内側の岸 (渓流より短い道のりで堰堤に近い) が少し低くなり、参照より小さめに出る。10% 以内を許す。
   const err = Math.abs(res.Vtrap - Vref) / Vref;
-  console.log(`  L 字: V=${res.Vtrap.toFixed(0)} 参照=${Vref.toFixed(0)} 誤差=${(err * 100).toFixed(1)}% i0=${res.i0.toFixed(3)}`);
-  assert.ok(err < 0.06, `誤差 ${(err * 100).toFixed(1)}%`);
+  console.log(`  曲がった谷: V=${res.Vtrap.toFixed(0)} 参照=${Vref.toFixed(0)} 誤差=${(err * 100).toFixed(1)}% 堆砂長=${res.length.toFixed(0)} m i0=${res.i0.toFixed(4)}`);
+  assert.ok(err < 0.10 && res.Vtrap <= Vref * 1.02, `誤差 ${(err * 100).toFixed(1)}%`);
+});
+
+test('堰堤のすぐ横の斜面に、天端より高く積もらない [ユーザー指摘: 斜面に上がらず、くぼみにたまる]', () => {
+  // 面の高さは、堰堤からの距離 × 計画堆砂勾配 より高くならない (どの向きにも勾配 g を超えない)
+  const W = 61, H = 300, cx = 30;
+  const ctx = terrain(W, H, CELL, (r, c) => 500 - S * r * CELL + K * Math.abs(c - cx) * CELL, 2000);
+  const dam = 200 * W + cx, g = S * 0.5;
+  const res = evalDam(ctx, dam, { height: 10, ratio: 0.5, damType: 'open' });
+  const crest = ctx.z[dam] + 10;
+  let worst = 0;
+  for (let k = 0; k < res.cells.length; k++) {
+    const i = res.cells[k];
+    const top = ctx.z[i] + res.depths[k];
+    const dist = Math.hypot(i % W - cx, ((i / W) | 0) - 200) * CELL;
+    worst = Math.max(worst, top - (crest + g * dist * 1.0825)); // 8 方向の距離の誤差 (最大 8.25%)
+  }
+  assert.ok(worst < 0.05, `面が ${worst.toFixed(2)} m 高すぎる`);
 });
 
 test('底幅 80 m の平らな谷: 流出土砂量の集水域が堤軸で受ける範囲になる [Grok 再レビュー 中4]', () => {

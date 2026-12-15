@@ -12,7 +12,7 @@ const $ = (id) => document.getElementById(id);
 const fmt = (v, d = 0) => v.toLocaleString('ja-JP', { maximumFractionDigits: d, minimumFractionDigits: d });
 const fmtV = (v) => (!Number.isFinite(v) ? '—' : v >= 1e5 ? fmt(v / 1e4, 1) + ' 万m³' : fmt(v) + ' m³');
 const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const TYPE_NAME = { closed: '不透過型', open: '透過型' };
+const TYPE_NAME = { closed: '不透過型', partial: '部分透過型', open: '透過型' };
 
 const LAYERS = {
   ortho: { label: '航空写真', file: 'ortho.jpg' },
@@ -289,7 +289,7 @@ function recompute(d, p = d.params, o = d.outParams) {
   d.table = fillTable(S.ctx, d.idx, d.params, 24);
   disposeDam(d);
   d.deposit = buildDeposit(d.result.cells, d.result.depths, { ghost: true, dam: d.idx, damDepth: d.result.height });
-  if (d.result.damType === 'closed' && !d.result.removal) {
+  if (d.result.damType !== 'open' && !d.result.removal) {
     // 不透過型 (除石なし): ふだんから平常時堆砂勾配までたまっている部分
     d.normal = buildDeposit(d.result.normalCells, d.result.normalDepths, { color: [0.55, 0.52, 0.48], dam: d.idx, damDepth: d.result.height, opacity: 0.9 });
   }
@@ -427,7 +427,8 @@ function buildDeposit(cells, depths, opt = {}) {
       const k = j * nx + i, gi = (r0 + j) * W + (c0 + i);
       const d = dep[k];
       pos[k * 3] = (c0 + i) * cell;
-      pos[k * 3 + 1] = z[gi] - S.meta.zmin + (d > 0 ? d + (opt.ghost ? 0.05 : opt.color ? 0.12 : 0.2) : -1);
+      // たまっていない点は地面の高さに置く (へりが地面につながり、すき間が見えない)
+      pos[k * 3 + 1] = z[gi] - S.meta.zmin + (d > 0 ? d : 0) + (opt.ghost ? 0.05 : opt.color ? 0.12 : 0.2);
       pos[k * 3 + 2] = (r0 + j) * cell;
       const t = d > 0 ? Math.min(1, d / dmax) : 0;
       if (opt.ghost) tmp.setRGB(0.55, 0.8, 1.0);
@@ -440,11 +441,10 @@ function buildDeposit(cells, depths, opt = {}) {
   for (let j = 0; j < ny - 1; j++) {
     for (let i = 0; i < nx - 1; i++) {
       const a = j * nx + i, b = a + 1, c = a + nx, e = c + 1;
+      // 1 点でもたまっていれば三角形を張る (へりは地面へ下りる)
       const A = dep[a] > 0, B = dep[b] > 0, C = dep[c] > 0, E = dep[e] > 0;
-      if (A && C && B) idx.push(a, c, b);
-      if (B && C && E) idx.push(b, c, e);
-      if (A && B && E && !C) idx.push(a, e, b);
-      if (A && C && E && !B) idx.push(a, c, e);
+      if (A || C || B) idx.push(a, c, b);
+      if (B || C || E) idx.push(b, c, e);
     }
   }
   const g = new THREE.BufferGeometry();
@@ -506,7 +506,7 @@ function renderPanel() {
   $('pHV').textContent = (+$('pH').value).toFixed(1) + ' m';
   $('pRatioV').textContent = (+$('pRatio').value).toFixed(2);
   $('exagV').textContent = (+$('exag').value).toFixed(1) + ' 倍';
-  const closed = $('pType').value === 'closed';
+  const closed = $('pType').value !== 'open';
   for (const id of ['pRemRow', 'pNormRow', 'pNormHelp']) $(id).style.display = closed ? '' : 'none';
   if (d && d.result) {
     const r = d.result, o = d.out, src = d.src;
@@ -525,7 +525,7 @@ function renderPanel() {
     const si = r.slopeInfo || {};
     if (si.adverse) warns.push('堰堤の上流の河床が堰堤より低い (逆勾配) ため、現渓床勾配を 0 としています。この地点の結果は使えません。');
     else if (si.short) warns.push(`上流の渓流が短く、現渓床勾配を ${fmt(si.length || 0)} m の区間でしか測れていません。渓流 (青い線) の上に置き直してください。`);
-    if (r.damType === 'closed' && !r.removal && !(r.capture > 0) && r.depCapped) {
+    if (r.damType !== 'open' && !r.removal && !(r.capture > 0) && r.depCapped) {
       warns.push(`河床が急 (${fmt(r.i0 * 100, 1)}%) なため、計画堆砂勾配が上限 1/6 で頭打ちになり、平常時堆砂勾配 (現渓床の ${fmt(d.params.normalRatio, 2)} 倍) と同じ高さになりました。除石なしの計画捕捉量は 0 です。除石で確保する場合は ${fmtV(r.Vnormal)}。`);
     } else if (!(r.Vtrap > 0)) warns.push('この条件ではためられる容量がありません (計画堆砂面が河床より下)。');
     if (o.error) warns.push('流出土砂量を計算できません: ' + o.error.map(esc).join(' / '));
@@ -592,7 +592,7 @@ function renderPanel() {
   // 比較表
   const tb = document.querySelector('#cmp tbody');
   tb.innerHTML = S.dams.filter((x) => x.result).map((x) => `<tr data-id="${x.id}" class="${x === S.active ? 'active' : ''}">
-    <td>${x.id}${x.kept ? '' : '*'}</td><td>${x.result.damType === 'open' ? '透過' : '不透過'}</td><td>${fmt(x.params.height, 1)}</td><td>${fmt(x.result.Vtrap)}${x.result.truncated ? '⚠' : ''}</td>
+    <td>${x.id}${x.kept ? '' : '*'}</td><td>${{ open: '透過', partial: '部分透過', closed: '不透過' }[x.result.damType]}</td><td>${fmt(x.params.height, 1)}</td><td>${fmt(x.result.Vtrap)}${x.result.truncated ? '⚠' : ''}</td>
     <td>${fmt(x.result.Vdam)}${x.result.open ? '⚠' : ''}</td><td>${x.result.Vtrap > 0 && x.result.Vdam > 0 ? fmt(x.result.efficiency, 1) : '—'}</td><td>${x.out.error ? '—' : fmt(outV(x))}</td></tr>`).join('');
   tb.querySelectorAll('tr').forEach((tr) => tr.onclick = () => {
     const x = S.dams.find((y) => y.id === +tr.dataset.id);

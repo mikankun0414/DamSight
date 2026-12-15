@@ -119,7 +119,7 @@ export const DEFAULTS = {
   height: 10,          // 有効高 H (m)
   ratio: 0.67,         // 計画堆砂勾配 = 現渓床勾配 × ratio (指針 1/2〜2/3、p.40)
   normalRatio: 0.5,    // 平常時堆砂勾配 = 現渓床勾配 × normalRatio (上限 1/2、p.40)
-  damType: 'closed',   // 'closed' 不透過型 / 'open' 透過型
+  damType: 'closed',   // 'closed' 不透過型 / 'partial' 部分透過型 (計算は不透過型と同じ、指針 図-13) / 'open' 透過型
   removal: false,      // 不透過型で、除石により計画堆積量 (現渓床〜平常時堆砂面) も確保するか
   slopeWindow: 200,    // 現渓床勾配を測る区間 (m)。指針 p.25「概ね上流 200 m」
   depCap: 1 / 6,       // 計画堆砂勾配の上限 (tan)。指針 p.40
@@ -254,6 +254,65 @@ function upstreamChannels(ctx, dam, gen, lmax, crest, g, roots = []) {
 }
 
 /**
+ * セルの集まり cells と、その上の面の高さ h を受け取り、隣どうしの傾きが slope を超えないよう
+ * 高い側を下げた面を返す (h'(i) = min_j h(j) + slope × 距離)。低い順に広げる (ダイクストラ法)。
+ * gen は cells に付いている印 (ctx.mark)。
+ */
+function envelope(ctx, cells, h, slope, gen) {
+  const { W, H, mark, cell } = ctx;
+  const n = cells.length;
+  if (!ctx.envIdx || ctx.envIdx.length !== ctx.n) ctx.envIdx = new Int32Array(ctx.n);
+  const idx = ctx.envIdx;
+  for (let k = 0; k < n; k++) idx[cells[k]] = k;
+  const out = Float64Array.from(h);
+  const done = new Uint8Array(n);
+  // 2 分ヒープ (高さの低い順)。要素は k
+  const hk = [], hv = [];
+  const push = (k, v) => {
+    let q = hk.length; hk.push(k); hv.push(v);
+    while (q) { const p = (q - 1) >> 1; if (hv[p] <= v) break; hk[q] = hk[p]; hv[q] = hv[p]; q = p; }
+    hk[q] = k; hv[q] = v;
+  };
+  const pop = () => {
+    const k = hk[0], v = hv[0], lk = hk.pop(), lv = hv.pop();
+    if (hk.length) {
+      let q = 0; const m = hk.length;
+      for (;;) {
+        const a = 2 * q + 1, b = a + 1; let c = -1, cv = lv;
+        if (a < m && hv[a] < cv) { c = a; cv = hv[a]; }
+        if (b < m && hv[b] < cv) { c = b; cv = hv[b]; }
+        if (c < 0) break;
+        hk[q] = hk[c]; hv[q] = hv[c]; q = c;
+      }
+      hk[q] = lk; hv[q] = lv;
+    }
+    return [k, v];
+  };
+  for (let k = 0; k < n; k++) push(k, out[k]);
+  const s1 = slope * cell, s2 = slope * cell * Math.SQRT2;
+  while (hk.length) {
+    const [k, v] = pop();
+    if (done[k] || v > out[k]) continue;
+    done[k] = 1;
+    const i = cells[k], c = i % W, r = (i / W) | 0;
+    for (let dr = -1; dr <= 1; dr++) {
+      const rr = r + dr; if (rr < 0 || rr >= H) continue;
+      for (let dc = -1; dc <= 1; dc++) {
+        if (!dr && !dc) continue;
+        const cc = c + dc; if (cc < 0 || cc >= W) continue;
+        const j = rr * W + cc;
+        if (mark[j] !== gen) continue; // 同じ堆砂の範囲の中だけ
+        const kj = idx[j];
+        if (done[kj]) continue;
+        const cand = v + (dr && dc ? s2 : s1);
+        if (cand < out[kj]) { out[kj] = cand; push(kj, cand); }
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * セル i の水が堤軸 (壁) を通って流れるか (堰堤の集水域の中か)。流れ先をたどり、結果を印 (gen / -gen) で覚える。
  * 堆砂は堰堤の集水域の中だけに入れる (低い鞍部を越えて隣の谷へ広がらないように)。
  * 堰堤の 1 セルではなく堤軸の線で判定するので、平らな谷底で流れ筋が平行に並んでいても入る。
@@ -306,17 +365,13 @@ function flood(ctx, st, crest, g, baseG, keepCells) {
   for (const i of list) tryPush(i, lch[i]);
   let V = 0, A = 0, maxD = 0, maxL = 0, truncated = false;
   const cells = [], depths = [];
+  const got = [], gotL = [];
   const c0 = axis.c, r0 = axis.r, fx = axis.fx, fy = axis.fy;
   for (let qh = 0; qh < qt; qh++) {
     const i = queue[qh], l = lq[qh];
-    const top = crest + g * l;
-    const bot = baseG == null ? z[i] : Math.max(z[i], crest + baseG * l);
-    const dz = top - bot;
-    V += dz * area; A += area;
-    if (dz > maxD) maxD = dz;
+    got.push(i); gotL.push(l);
     if (chMark[i] === st.chGen && l > maxL) maxL = l;
     if (edge[i]) truncated = true;
-    if (keepCells) { cells.push(i); depths.push(top - z[i]); }
     const c = i % W, r = (i / W) | 0;
     for (let dr = -1; dr <= 1; dr++) {
       const rr = r + dr; if (rr < 0 || rr >= H) continue;
@@ -338,6 +393,21 @@ function flood(ctx, st, crest, g, baseG, keepCells) {
         mark[j] = gen; queue[qt] = j; lq[qt++] = lj;
       }
     }
+  }
+  // 面をならす: 本川と支流など、別々の渓流から距離を受け取った境目で面が段にならないよう、
+  // 面の傾きがどの向きにも勾配 g を超えないところまで高い側を下げる (下からの包絡面)。
+  // 平常時の面 (baseG) も同じようにならす。
+  const top = envelope(ctx, got, gotL.map((l) => crest + g * l), g, gen);
+
+  const base = baseG == null ? null : envelope(ctx, got, gotL.map((l) => crest + baseG * l), baseG, gen);
+  for (let k = 0; k < got.length; k++) {
+    const i = got[k];
+    const bot = base ? Math.max(z[i], base[k]) : z[i];
+    const dz = top[k] - bot;
+    if (!(dz > 0)) continue;
+    V += dz * area; A += area;
+    if (dz > maxD) maxD = dz;
+    if (keepCells) { cells.push(i); depths.push(top[k] - z[i]); }
   }
   return { V, A, maxD, maxL, truncated, cells: keepCells ? Int32Array.from(cells) : null, depths: keepCells ? Float32Array.from(depths) : null };
 }
@@ -412,7 +482,7 @@ export function evalDam(ctx, dam, opt = {}) {
 export function fillTable(ctx, dam, opt = {}, levels = 24) {
   const p = { ...DEFAULTS, ...opt };
   const P = prepare(ctx, dam, p);
-  const mode = p.damType === 'closed' && !p.removal ? 'grad' : 'height';
+  const mode = p.damType !== 'open' && !p.removal ? 'grad' : 'height';
   const xs = [0], vs = [0];
   for (let k = 1; k <= levels; k++) {
     const t = k / levels;
