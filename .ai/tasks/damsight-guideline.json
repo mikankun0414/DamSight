@@ -1,0 +1,48 @@
+{
+ "external_dependency": false,
+ "important": true,
+ "work_type": "implementation",
+ "workflow": {
+  "mode": "normal"
+ },
+ "role": "lead",
+ "title": "DamSight 指針の原文に合わせた修正とレビュー対応",
+ "target": "web/js/core.js, web/js/app.js, web/index.html, web/css/app.css, tools/prep_region.py, tests/",
+ "change": "渓流長 L_dy11/L_dy12・Bd の決め方を指針 (国総研資料第904号 H28) に合わせ、3 AI のレビュー指摘と再レビューの指摘を修正。",
+ "constraints": "業務データ由来の派生物 (web/data, work) をコミットしない。",
+ "acceptance": "pytest tests/test_synthetic.py (core.test.mjs 11件, regress.test.mjs 11件) と tests/ui_smoke.py が合格。",
+ "ownership": "主担当 (claude-opus-5-5)",
+ "lead": {
+  "agent": "claude",
+  "model": "claude-opus-5-5",
+  "origin": "anthropic"
+ },
+ "review": {
+  "reports": [
+   {
+    "path": ".ai/reports/review-grok.md",
+    "agent": "cursor",
+    "model": "grok-4.7-high",
+    "origin": "xai"
+   },
+   {
+    "path": ".ai/reports/review-astra.md",
+    "agent": "codex",
+    "model": "gpt-6.3-astra",
+    "origin": "openai"
+   },
+   {
+    "path": ".ai/reports/review-fable.md",
+    "agent": "claude",
+    "model": "claude-fable-5-2",
+    "origin": "anthropic"
+   },
+   {
+    "path": ".ai/reports/rereview-grok.md",
+    "agent": "cursor",
+    "model": "grok-4.7-high",
+    "origin": "xai"
+   }
+  ]
+ }
+}

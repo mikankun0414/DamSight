@@ -46,7 +46,7 @@ export function makeContext(meta, z, rec, acc) {
 }
 
 function nextGen(ctx) {
-  if (ctx.gen > 2e9) { ctx.mark.fill(0); ctx.chMark.fill(0); ctx.entryMark.fill(0); ctx.wall.fill(0); if (ctx.catchMark) ctx.catchMark.fill(0); ctx.gen = 0; }
+  if (ctx.gen > 2e9) { ctx.mark.fill(0); ctx.chMark.fill(0); ctx.entryMark.fill(0); ctx.wall.fill(0); if (ctx.catchMark) ctx.catchMark.fill(0); if (ctx.rootMark) ctx.rootMark.fill(0); ctx.gen = 0; }
   return ++ctx.gen;
 }
 
@@ -202,7 +202,7 @@ function damAxis(ctx, dam, crest, p, wallGen) {
  * 堰堤から上流の渓流 (支流も含む) を、渓流沿いの距離 l つきで列挙する。
  * あわせて、渓流へ流れ込む斜面のセルに「合流点の距離」を付ける (面 crest + g·l より低い所だけ)。
  */
-function upstreamChannels(ctx, dam, gen, lmax, crest, g) {
+function upstreamChannels(ctx, dam, gen, lmax, crest, g, roots = []) {
   const { W, donorStart, donors, isCh, chMark, entryMark, lch, z, rec, cell } = ctx;
   if (!ctx.entRef) ctx.entRef = new Int32Array(ctx.n);
   const entRef = ctx.entRef;
@@ -217,6 +217,13 @@ function upstreamChannels(ctx, dam, gen, lmax, crest, g) {
   const list = [];
   const stack = [dam];
   chMark[dam] = gen; lch[dam] = 0;
+  // 堤軸の他のセルも出発点にする (平らな谷底では、堰堤のセルと平行に別の流れ筋が堤軸を横切る)
+  for (const r of roots) {
+    if (r === dam || chMark[r] === gen || entryMark[r] === gen) continue;
+    if (isCh[r]) { chMark[r] = gen; list.push(r); } else { entryMark[r] = gen; entRef[r] = r; }
+    lch[r] = 0;
+    stack.push(r);
+  }
   while (stack.length) {
     const c = stack.pop();
     const onCh = chMark[c] === gen;
@@ -293,8 +300,7 @@ function flood(ctx, st, crest, g, baseG, keepCells) {
       if (rr < 0 || cc < 0 || rr >= H || cc >= W) continue;
       if (dc * axis.fx + dr * axis.fy >= 0) continue; // 上流側だけ
       const j = rr * W + cc;
-      tryPush(j, chMark[j] === st.chGen || ctx.entryMark[j] === st.chGen ? lch[j]
-        : Math.max(0, -((cc - axis.c) * axis.fx + (rr - axis.r) * axis.fy) * cell));
+      tryPush(j, chMark[j] === st.chGen || ctx.entryMark[j] === st.chGen ? lch[j] : 0);
     }
   }
   for (const i of list) tryPush(i, lch[i]);
@@ -324,10 +330,8 @@ function flood(ctx, st, crest, g, baseG, keepCells) {
         const ux = cc - c0, uy = rr - r0;
         if (ux * ux + uy * uy < near * near && ux * fx + uy * fy > 0.5) continue;
         if (!inCatchment(ctx, j, wallGen, catchGen)) continue;
-        // 渓流・斜面の流れ筋の印が無いセル: 広がってきた元の l と、堤軸から上流向きの直線距離の大きい方
-        // (平らな谷底で、堰堤の渓流と平行に別の筋が流れていても、上流ほど面が高くなるようにする)
-        const lj = chMark[j] === st.chGen || ctx.entryMark[j] === st.chGen ? lch[j]
-          : Math.max(l, -(ux * fx + uy * fy) * cell);
+        // 渓流・斜面の流れ筋の印が無いセルは、広がってきた元のセルの l を引き継ぐ
+        const lj = chMark[j] === st.chGen || ctx.entryMark[j] === st.chGen ? lch[j] : l;
         const tj = crest + g * lj;
         const bj = baseG == null ? z[j] : Math.max(z[j], crest + baseG * lj);
         if (!(tj > bj)) continue;
@@ -352,10 +356,12 @@ function prepare(ctx, dam, p) {
   // 堆砂がとどきうる長さ: 面と河床の差が無くなる距離の 3 倍 (最大 5 km)
   const lmax = Math.min(5000, 3 * p.height / Math.max(i0 - ip, 0.003) + 50);
   const chGen = nextGen(ctx);
-  const list = upstreamChannels(ctx, dam, chGen, lmax, crest, ip);
+  // 堤軸のうち谷の中 (天端より低い) のセル
+  const axisCells = ax.wallCells.filter((w) => ctx.valid[w] && ctx.z[w] < crest);
+  const list = upstreamChannels(ctx, dam, chGen, lmax, crest, ip, axisCells);
   const near = (Math.max(ax.ends[0], ax.ends[1]) + 10) / ctx.cell;
   const catchGen = nextGen(ctx);
-  return { zb, crest, si, i0, ip, ipRaw, inorm, ax, st: { list, wallGen, chGen, axis: ax.axis, near, wallCells: ax.wallCells, dam, catchGen } };
+  return { zb, crest, si, i0, ip, ipRaw, inorm, ax, st: { list, wallGen, chGen, axis: ax.axis, near, wallCells: ax.wallCells, dam, catchGen }, axisCells };
 }
 
 /**
@@ -390,6 +396,7 @@ export function evalDam(ctx, dam, opt = {}) {
     Vdam: ax.Vdam, crestLength: ax.ends[0] + ax.ends[1], open: ax.open, edge: ax.edge, notClosed: ax.notClosed,
     efficiency: ax.Vdam > 0 ? Vtrap / ax.Vdam : 0,
     axis: ax.axis,
+    axisCells: P.axisCells, // 堤軸のうち谷の中のセル (流出土砂量の集水域の出発点に使う)
     catchment: ctx.acc[dam] * area,
     cells: full.cells, depths: full.depths,
     normalCells: normal ? normal.cells : null, normalDepths: normal ? normal.depths : null,
@@ -613,21 +620,30 @@ export function catchmentSources(ctx, dam, opt = {}) {
   if (ctx.spiThr === undefined) indexThresholds(ctx);
   const { donorStart, donors, isCh, acc, cell, z, rec, edge } = ctx;
   const a1 = cell * cell, zeroThr = zeroArea / a1;
+  // 出発点: 堰堤のセルと、堤軸のうち谷の中のセル (opt.roots)。平らな谷底では堤軸を平行な流れ筋が横切る
+  if (!ctx.rootMark) ctx.rootMark = new Int32Array(ctx.n);
+  const rootGen = nextGen(ctx), rootMark = ctx.rootMark;
   const cells = [dam];
+  rootMark[dam] = rootGen;
+  for (const r of opt.roots || []) if (rootMark[r] !== rootGen && ctx.valid[r]) { rootMark[r] = rootGen; cells.push(r); }
+  const nRoot = cells.length;
   for (let h = 0; h < cells.length; h++) {
     const c = cells[h];
-    for (let k = donorStart[c]; k < donorStart[c + 1]; k++) cells.push(donors[k]);
+    for (let k = donorStart[c]; k < donorStart[c + 1]; k++) {
+      const d = donors[k];
+      if (rootMark[d] !== rootGen) cells.push(d);
+    }
   }
   if (!ctx.srcDist) { ctx.srcDist = new Float32Array(ctx.n); ctx.srcUp = new Float32Array(ctx.n); }
   const dist = ctx.srcDist, up = ctx.srcUp;
-  dist[dam] = 0;
+  for (let k = 0; k < nRoot; k++) dist[cells[k]] = 0;
   const cls = new Uint8Array(cells.length);
   const area = new Float64Array(SOURCE_CLASSES.length);
   const chLen = { bedSteep: 0, bedGentle: 0 };
   const deg30 = Math.tan(30 * Math.PI / 180), deg20 = Math.tan(20 * Math.PI / 180), deg15 = Math.tan(15 * Math.PI / 180);
   let zmax = -Infinity, far = 0, truncated = false;
   // 堰堤までの流れの距離 (上流ほど後に出てくるので、前から順に足せる)
-  for (let k = 1; k < cells.length; k++) {
+  for (let k = nRoot; k < cells.length; k++) {
     const i = cells[k], r = rec[i];
     dist[i] = dist[r] + stepLen(ctx, i, r);
   }
@@ -641,7 +657,7 @@ export function catchmentSources(ctx, dam, opt = {}) {
       const bt = r >= 0 ? Math.max(0, (z[i] - z[r]) / stepLen(ctx, i, r)) : t;
       const sm = 0.5 * (bt + Math.min(t, bt * 2 + 0.05));
       c = sm >= deg15 ? 1 : 2;
-      if (r >= 0 && i !== dam) chLen[c === 1 ? 'bedSteep' : 'bedGentle'] += stepLen(ctx, i, r);
+      if (r >= 0 && rootMark[i] !== rootGen) chLen[c === 1 ? 'bedSteep' : 'bedGentle'] += stepLen(ctx, i, r);
     } else if (t >= deg20 && Math.log(As / Math.max(t, 1e-3)) >= ctx.twiThr) c = 3;
     else if (t >= deg30) c = 4;
     else if (Math.log(As * Math.max(t, 1e-4)) >= ctx.spiThr) c = 5;
@@ -674,7 +690,7 @@ export function catchmentSources(ctx, dam, opt = {}) {
       heads++;
       if (!hasZeroDonor) { L12head += m; zeroHeads++; } // 渓流の最上端から直接分水嶺へ
     }
-    if (isCh[i] && i !== dam) {
+    if (isCh[i] && rootMark[i] !== rootGen) {
       const L = stepLen(ctx, i, rec[i]);
       const b = bedWidthCached(ctx, i);
       if (b > 0) { bdOkSum += b * L; bdOkLen += L; bdList.push(b); } else bdBadLen += L;
@@ -694,15 +710,16 @@ export function catchmentSources(ctx, dam, opt = {}) {
 }
 
 /** 地点 i から流れに沿って下り、dam に届くならその経路を返す */
-export function flowPathTo(ctx, i, dam, maxSteps = 100000) {
+export function flowPathTo(ctx, i, dam, maxSteps = 100000, targets = null) {
   const path = [i];
   let cur = i, L = 0;
-  for (let k = 0; k < maxSteps && cur !== dam; k++) {
+  const hit = (c) => c === dam || (targets && targets.has(c)); // targets: 堤軸のセルの Set
+  for (let k = 0; k < maxSteps && !hit(cur); k++) {
     const r = ctx.rec[cur];
     if (r < 0) return null;
     L += stepLen(ctx, cur, r); cur = r; path.push(cur);
   }
-  return cur === dam ? { path, length: L, drop: ctx.z[i] - ctx.z[dam] } : null;
+  return hit(cur) ? { path, length: L, drop: ctx.z[i] - ctx.z[cur] } : null;
 }
 
 // ------------------------------------------------------------------ 流出土砂量

@@ -240,8 +240,10 @@ function checkForm() {
 // 集水域の解析は位置・渓流の基準・0次谷の面積が同じなら使い回す
 function getSources(d) {
   const za = d.outParams ? d.outParams.zeroArea : OUTFLOW_DEFAULTS.zeroArea;
-  const key = d.idx + ':' + S.ctx.chThreshold + ':' + za;
-  if (d.srcKey !== key) { d.src = catchmentSources(S.ctx, d.idx, { zeroArea: za }); d.srcKey = key; }
+  // 出発点は堰堤のセルと堤軸のうち谷の中のセル (平らな谷底では平行な流れ筋も堤軸で受ける)
+  const roots = d.result ? d.result.axisCells : [];
+  const key = d.idx + ':' + S.ctx.chThreshold + ':' + za + ':' + roots.length + ':' + (roots[0] ?? '') + ':' + (roots[roots.length - 1] ?? '');
+  if (d.srcKey !== key) { d.src = catchmentSources(S.ctx, d.idx, { zeroArea: za, roots }); d.srcKey = key; }
   return d.src;
 }
 
@@ -380,7 +382,9 @@ function clearPath() {
 
 function showPath(i) {
   clearPath();
-  const fp = flowPathTo(S.ctx, i, S.active.idx);
+  const d = S.active;
+  if (!d.axisSet || d.axisSetFor !== d.result) { d.axisSet = new Set(d.result.axisCells); d.axisSetFor = d.result; }
+  const fp = flowPathTo(S.ctx, i, d.idx, 100000, d.axisSet);
   if (!fp) return null;
   const pts = [];
   for (const c of fp.path) { const p = cellXYZ(c, 2.5); pts.push(p.x, p.y, p.z); }
@@ -496,6 +500,8 @@ const W_ = (t) => `<span class="warn">${t}</span>`;
 function renderPanel() {
   const d = S.active;
   $('resultBody').hidden = !d;
+  // 入力がおかしいあいだは、前の結果をうすく表示する (計算し直していないので)
+  $('resultBody').style.opacity = S.formErrors.length ? 0.35 : '';
   $('hint').hidden = !!d;
   $('pHV').textContent = (+$('pH').value).toFixed(1) + ' m';
   $('pRatioV').textContent = (+$('pRatio').value).toFixed(2);
@@ -516,7 +522,12 @@ function renderPanel() {
     if (r.edge) warns.push('堤軸 (堰堤の横の線) がデータの範囲の端・データの無い所にかかっています。堤体積は正しくありません。');
     else if (r.notClosed) warns.push('袖の先で地面がまた低くなっています (小さな高まりで止まっただけ)。谷が閉じていない可能性があります。');
     else if (r.open) warns.push('谷が開けすぎていて、堤軸が両岸に届きません。');
-    if (!(r.Vtrap > 0)) warns.push('この条件ではためられる容量がありません (計画堆砂面が河床より下)。');
+    const si = r.slopeInfo || {};
+    if (si.adverse) warns.push('堰堤の上流の河床が堰堤より低い (逆勾配) ため、現渓床勾配を 0 としています。この地点の結果は使えません。');
+    else if (si.short) warns.push(`上流の渓流が短く、現渓床勾配を ${fmt(si.length || 0)} m の区間でしか測れていません。渓流 (青い線) の上に置き直してください。`);
+    if (r.damType === 'closed' && !r.removal && !(r.capture > 0) && r.depCapped) {
+      warns.push(`河床が急 (${fmt(r.i0 * 100, 1)}%) なため、計画堆砂勾配が上限 1/6 で頭打ちになり、平常時堆砂勾配 (現渓床の ${fmt(d.params.normalRatio, 2)} 倍) と同じ高さになりました。除石なしの計画捕捉量は 0 です。除石で確保する場合は ${fmtV(r.Vnormal)}。`);
+    } else if (!(r.Vtrap > 0)) warns.push('この条件ではためられる容量がありません (計画堆砂面が河床より下)。');
     if (o.error) warns.push('流出土砂量を計算できません: ' + o.error.map(esc).join(' / '));
     if (src && src.truncated) warns.push('集水域がデータの範囲の端で切れています。流出土砂量は小さく出ています。');
     $('rWarn').hidden = !warns.length;
@@ -573,7 +584,7 @@ function renderPanel() {
       ['堆砂の面積', fmt(r.Atrap) + ' m²'],
       ['最大堆砂厚', fmt(r.maxDepth, 1) + ' m'],
       ['堤長 (天端)', fmt(r.crestLength, 1) + ' m' + (r.edge ? ' ' + W_('データ範囲の端') : r.notClosed ? ' ' + W_('谷が閉じていない') : r.open ? ' ' + W_('谷が開けすぎ') : '')],
-      ['集水面積', fmt(r.catchment / 1e6, 3) + ' km²'],
+      ['集水面積 (堤軸で受ける範囲)', fmt((src ? src.total : r.catchment) / 1e6, 3) + ' km²'],
       ['渓流とみなす集水面積', fmt(S.ctx.chThreshold / 1e6, 3) + ' km²'],
       ['位置 (平面直角)', `X ${fmt(Y, 1)} / Y ${fmt(X, 1)}`],
     ].map(row).join('');

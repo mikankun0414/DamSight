@@ -170,3 +170,46 @@ test('K_f2 の両端と、おかしな入力をはじく [Fable 15/16/17, Astra 
     assert.ok(r.error, `error for ${JSON.stringify(bad)}`);
   }
 });
+
+test('L 字に曲がった V 字谷: 渓流沿いの距離で引いた面との差が小さい [Grok 再レビュー 中1]', () => {
+  // 堰堤から北へ 40 m 進み、そこから東へ曲がる渓流。標高 = 渓流沿いの距離 s の河床 + 側壁 (渓流までの距離 × K)
+  const W = 260, H = 200, CELLm = CELL, r0 = 180, c0 = 40, bend = 20; // 折れは 20 セル (40 m) 上流
+  const near = (r, c) => { // 渓流 (折れ線) までの距離と、その点の沿川距離 (m)
+    const a = [Math.max(r, r0 - bend), c0]; // 縦の区間 (列 c0、下端〜行 r0-bend。堰堤より下流は s が負)
+    const da = Math.hypot(r - a[0], c - a[1]), sa = (r0 - a[0]) * CELLm;
+    const rb = r0 - bend, cb = Math.max(c, c0); // 横の区間 (行 rb、列 c0〜)
+    const db = Math.hypot(r - rb, c - cb), sb = (bend + (cb - c0)) * CELLm;
+    return da <= db ? [da * CELLm, sa] : [db * CELLm, sb];
+  };
+  const f = (r, c) => { const [d, s] = near(r, c); return 300 + S * s + K * d; };
+  const ctx = terrain(W, H, CELL, f, 2000);
+  const dam = r0 * W + c0;
+  const Hd = 10, ratio = 0.5;
+  const res = evalDam(ctx, dam, { height: Hd, ratio, damType: 'open' });
+  // 参照: 堤軸より上流 (行 < r0) で、渓流沿いの距離で引いた面より低いセルの体積
+  const g = S * ratio, crest = f(r0, c0) + Hd;
+  let Vref = 0;
+  for (let r = 0; r < r0; r++) for (let c = 0; c < W; c++) {
+    const [, s] = near(r, c); const d = crest + g * s - f(r, c);
+    if (d > 0) Vref += d * CELL * CELL;
+  }
+  const err = Math.abs(res.Vtrap - Vref) / Vref;
+  console.log(`  L 字: V=${res.Vtrap.toFixed(0)} 参照=${Vref.toFixed(0)} 誤差=${(err * 100).toFixed(1)}% i0=${res.i0.toFixed(3)}`);
+  assert.ok(err < 0.06, `誤差 ${(err * 100).toFixed(1)}%`);
+});
+
+test('底幅 80 m の平らな谷: 流出土砂量の集水域が堤軸で受ける範囲になる [Grok 再レビュー 中4]', () => {
+  const W = 101, H = 400, cx = 50, half = 20;
+  const ctx = terrain(W, H, CELL, (r, c) => 500 - S * r * CELL + K * Math.max(0, Math.abs(c - cx) - half) * CELL, 2000);
+  // 集水量のいちばん大きい渓流セル (片方の岸ぎわ) に置く
+  let dam = -1;
+  for (let c = 0; c < W; c++) { const i = 300 * W + c; if (dam < 0 || ctx.acc[i] > ctx.acc[dam]) dam = i; }
+  const r = evalDam(ctx, dam, { height: 10, ratio: 0.5, damType: 'open' });
+  const one = catchmentSources(ctx, dam);
+  const axis = catchmentSources(ctx, dam, { roots: r.axisCells });
+  // 堤軸の上流は谷全体 (堤軸が両岸に届いている) → 約 300 行 × W
+  const whole = 300 * W * CELL * CELL;
+  console.log(`  80 m 平底: 堰堤セルだけ ${(one.total / 1e4).toFixed(2)} ha / 堤軸 ${(axis.total / 1e4).toFixed(2)} ha / 谷全体 ${(whole / 1e4).toFixed(2)} ha`);
+  assert.ok(axis.total > 0.85 * whole, `${axis.total} vs ${whole}`);
+  assert.ok(axis.L11 >= one.L11);
+});
