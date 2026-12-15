@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 .env
+# 業務データ由来の派生物はコミットしない
+work/
+web/data/
+node_modules/

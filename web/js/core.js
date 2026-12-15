@@ -1,0 +1,796 @@
+// DamSight 計算コア (レベル1: 計画堆砂勾配による幾何計算)
+// ブラウザと Node.js の両方で動く。DOM には触らない。
+//
+// 座標: セル番号 i = row * W + col。row は北→南、col は西→東。
+// 標高 z の NaN は「データなし」。埋めずにそのまま持ち、計算では無効として扱う。
+//
+// 根拠: 国総研資料 第904号「砂防基本計画策定指針（土石流・流木対策編）解説」(H28)。
+// ページ番号は資料に印刷された番号。
+
+const SQ2 = Math.SQRT2;
+
+/** データ一式から計算用の文脈を作る */
+export function makeContext(meta, z, rec, acc) {
+  const W = meta.width, H = meta.height, n = W * H;
+  // 上流側 (自分に流れ込むセル) の一覧を CSR 形式で作る
+  const cnt = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) { const r = rec[i]; if (r >= 0) cnt[r + 1]++; }
+  for (let i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+  const donors = new Int32Array(cnt[n]);
+  const fill = cnt.slice(0, n);
+  for (let i = 0; i < n; i++) { const r = rec[i]; if (r >= 0) donors[fill[r]++] = i; }
+  // 有効セルと「範囲の端」(外周、または無効セルの隣) の印
+  const valid = new Uint8Array(n), edge = new Uint8Array(n);
+  for (let i = 0; i < n; i++) valid[i] = z[i] === z[i] ? 1 : 0;
+  for (let r = 0; r < H; r++) {
+    for (let c = 0; c < W; c++) {
+      const i = r * W + c;
+      if (!valid[i]) continue;
+      if (r === 0 || c === 0 || r === H - 1 || c === W - 1) { edge[i] = 1; continue; }
+      for (let dr = -1; dr <= 1 && !edge[i]; dr++) {
+        for (let dc = -1; dc <= 1; dc++) if (!valid[i + dr * W + dc]) { edge[i] = 1; break; }
+      }
+    }
+  }
+  return {
+    W, H, n, cell: meta.cell, meta, z, rec, acc, valid, edge,
+    donorStart: cnt, donors,
+    isCh: new Uint8Array(n), chThreshold: 0,
+    // 作業用バッファ (毎回確保しない)
+    mark: new Int32Array(n), gen: 0,
+    chMark: new Int32Array(n), entryMark: new Int32Array(n), lch: new Float32Array(n),
+    wall: new Int32Array(n),
+    queue: new Int32Array(n), lq: new Float32Array(n),
+    bdCache: new Float32Array(n).fill(NaN),
+  };
+}
+
+function nextGen(ctx) {
+  if (ctx.gen > 2e9) { ctx.mark.fill(0); ctx.chMark.fill(0); ctx.entryMark.fill(0); ctx.wall.fill(0); if (ctx.catchMark) ctx.catchMark.fill(0); ctx.gen = 0; }
+  return ++ctx.gen;
+}
+
+/** 渓流 (1次谷以上) とみなす集水面積のしきい値 (m2) を設定する */
+export function setChannelThreshold(ctx, areaM2) {
+  const thr = areaM2 / (ctx.cell * ctx.cell);
+  const { acc, isCh, n, valid } = ctx;
+  for (let i = 0; i < n; i++) isCh[i] = valid[i] && acc[i] >= thr ? 1 : 0;
+  ctx.chThreshold = areaM2;
+}
+
+export function stepLen(ctx, a, b) {
+  const W = ctx.W;
+  const dr = Math.abs(((a / W) | 0) - ((b / W) | 0));
+  const dc = Math.abs((a % W) - (b % W));
+  return (dr && dc ? SQ2 : 1) * ctx.cell;
+}
+
+/** いちばん集水量の大きい上流セル (本川をさかのぼる) */
+export function mainDonor(ctx, i) {
+  const { donorStart, donors, acc } = ctx;
+  let best = -1, ba = -1;
+  for (let k = donorStart[i]; k < donorStart[i + 1]; k++) {
+    const d = donors[k];
+    if (acc[d] > ba) { ba = acc[d]; best = d; }
+  }
+  return best;
+}
+
+/**
+ * 現渓床勾配: 計画地点から本川を上流へ length m (既定 200 m) の平均 (指針 p.25)。
+ * 下流側は使わない (堰堤の下の滝や段差で跳ねないように)。
+ */
+export function bedSlopeInfo(ctx, i, length = 200) {
+  const { z } = ctx;
+  let cur = i, L = 0;
+  while (L < length) {
+    const d = mainDonor(ctx, cur);
+    if (d < 0 || !ctx.isCh[d] || !ctx.valid[d]) break;
+    L += stepLen(ctx, cur, d); cur = d;
+  }
+  if (L <= 0) return { i0: 0, length: 0, short: true, adverse: false };
+  const s = (z[cur] - z[i]) / L;
+  return { i0: Math.max(0, s), length: L, short: L < length * 0.5, adverse: s <= 0 };
+}
+export function bedSlope(ctx, i, length = 200) { return bedSlopeInfo(ctx, i, length).i0; }
+
+/** 流れの向きの単位ベクトル (x=東, y=南) を前後 length m の区間から求める */
+export function flowDirection(ctx, i, length = 30) {
+  const W = ctx.W;
+  let up = i, L = 0;
+  while (L < length) { const d = mainDonor(ctx, up); if (d < 0) break; L += stepLen(ctx, up, d); up = d; }
+  let dn = i; L = 0;
+  while (L < length) { const r = ctx.rec[dn]; if (r < 0) break; L += stepLen(ctx, dn, r); dn = r; }
+  const dx = (dn % W) - (up % W), dy = ((dn / W) | 0) - ((up / W) | 0);
+  const len = Math.hypot(dx, dy) || 1;
+  return [dx / len, dy / len];
+}
+
+/** 標高をセル座標 (col,row: 実数) で双一次補間。4隅のどれかが無効なら NaN */
+export function sampleZ(ctx, c, r) {
+  const { W, H, z } = ctx;
+  if (c < 0 || r < 0 || c > W - 1 || r > H - 1) return NaN;
+  const c0 = Math.min(W - 2, Math.floor(c)), r0 = Math.min(H - 2, Math.floor(r));
+  const fc = c - c0, fr = r - r0, i = r0 * W + c0;
+  return (z[i] * (1 - fc) + z[i + 1] * fc) * (1 - fr) + (z[i + W] * (1 - fc) + z[i + W + 1] * fc) * fr;
+}
+
+export const DEFAULTS = {
+  height: 10,          // 有効高 H (m)
+  ratio: 0.67,         // 計画堆砂勾配 = 現渓床勾配 × ratio (指針 1/2〜2/3、p.40)
+  normalRatio: 0.5,    // 平常時堆砂勾配 = 現渓床勾配 × normalRatio (上限 1/2、p.40)
+  damType: 'closed',   // 'closed' 不透過型 / 'open' 透過型
+  removal: false,      // 不透過型で、除石により計画堆積量 (現渓床〜平常時堆砂面) も確保するか
+  slopeWindow: 200,    // 現渓床勾配を測る区間 (m)。指針 p.25「概ね上流 200 m」
+  depCap: 1 / 6,       // 計画堆砂勾配の上限 (tan)。指針 p.40
+  crestWidth: 3,       // 天端幅 (m)
+  upSlope: 0.5,        // 上流のり勾配 1:n
+  downSlope: 0.2,      // 下流のり勾配 1:n
+  maxHalfLength: 400,  // 堤軸の片側の最大長 (m)
+  keepCells: true,     // 表示用に堆砂セルを返すか
+};
+
+/** 計算条件の確認。おかしい値があればその説明の配列を返す */
+export function validateDamParams(p) {
+  const e = [];
+  const fin = (k) => Number.isFinite(p[k]);
+  if (!fin('height') || p.height <= 0 || p.height > 100) e.push('有効高 H は 0〜100 m');
+  if (!fin('ratio') || p.ratio <= 0 || p.ratio > 1) e.push('計画堆砂勾配の倍率は 0〜1');
+  if (!fin('normalRatio') || p.normalRatio < 0 || p.normalRatio > 0.5) e.push('平常時堆砂勾配の倍率は 0〜0.5');
+  if (!fin('slopeWindow') || p.slopeWindow < 10) e.push('勾配を測る区間は 10 m 以上');
+  if (!fin('crestWidth') || p.crestWidth <= 0) e.push('天端幅は正の値');
+  if (!fin('upSlope') || p.upSlope < 0 || !fin('downSlope') || p.downSlope < 0) e.push('のり勾配は 0 以上');
+  return e;
+}
+
+/** 堤軸を求め、堤体積を積分し、堤軸のセルを「壁」として印を付ける */
+function damAxis(ctx, dam, crest, p, wallGen) {
+  const { W, cell, wall } = ctx;
+  const [fx, fy] = flowDirection(ctx, dam);
+  const ax = -fy, ay = fx; // 直角方向
+  const c0 = dam % W, r0 = (dam / W) | 0;
+  const ds = 0.5; // m 刻み
+  const k1 = p.crestWidth, k2 = 0.5 * (p.upSlope + p.downSlope);
+  let Vdam = 0, edge = false, open = false, notClosed = false;
+  const ends = [0, 0];
+  for (const sgn of [1, -1]) {
+    let s = 0, closed = false;
+    for (; s <= p.maxHalfLength; s += ds) {
+      const zz = sampleZ(ctx, c0 + sgn * ax * s / cell, r0 + sgn * ay * s / cell);
+      if (zz !== zz) { edge = true; break; } // データ範囲の外・データなし
+      if (!(zz < crest)) { closed = true; break; }
+      const d = crest - zz;
+      // 単位長さあたりの断面積: 天端幅×高さ + のりの三角形
+      Vdam += (k1 * d + k2 * d * d) * ds * (s === 0 ? 0.5 : 1);
+    }
+    if (!closed && !edge) open = true;
+    ends[sgn > 0 ? 0 : 1] = s;
+    // 小さな高まりで止まっただけでないか、先を少し見る
+    if (closed) {
+      const look = Math.max(20, s * 0.5);
+      for (let t = s + ds; t <= s + look; t += ds) {
+        const zz = sampleZ(ctx, c0 + sgn * ax * t / cell, r0 + sgn * ay * t / cell);
+        if (zz !== zz) break;
+        if (zz < crest - 0.5) { notClosed = true; break; }
+      }
+    }
+  }
+  // 壁: 堤軸の線をセルに落とす (斜めのすき間ができないよう 4 連結にする)
+  let prev = -1;
+  const wallCells = [];
+  const extra = 2 * cell;
+  for (let s = -(ends[1] + extra); s <= ends[0] + extra; s += cell * 0.25) {
+    const c = Math.round(c0 + ax * s / cell), r = Math.round(r0 + ay * s / cell);
+    if (c < 0 || r < 0 || c >= W || r >= ctx.H) continue;
+    const i = r * W + c;
+    if (i === prev) continue;
+    wall[i] = wallGen; wallCells.push(i);
+    if (prev >= 0) {
+      const pc = prev % W, pr = (prev / W) | 0;
+      if (pc !== c && pr !== r) { wall[pr * W + c] = wallGen; wallCells.push(pr * W + c); }
+    }
+    prev = i;
+  }
+  wall[dam] = wallGen; wallCells.push(dam);
+  return {
+    Vdam, ends, edge, open: open || edge || notClosed, notClosed, wallCells,
+    axis: { c: c0, r: r0, ax, ay, left: ends[0], right: ends[1], fx, fy },
+  };
+}
+
+/**
+ * 堰堤から上流の渓流 (支流も含む) を、渓流沿いの距離 l つきで列挙する。
+ * あわせて、渓流へ流れ込む斜面のセルに「合流点の距離」を付ける (面 crest + g·l より低い所だけ)。
+ */
+function upstreamChannels(ctx, dam, gen, lmax, crest, g) {
+  const { W, donorStart, donors, isCh, chMark, entryMark, lch, z, rec, cell } = ctx;
+  if (!ctx.entRef) ctx.entRef = new Int32Array(ctx.n);
+  const entRef = ctx.entRef;
+  const [dfx, dfy] = flowDirection(ctx, dam);
+  // 合流点 j での「上流向き」の単位ベクトル (堰堤なら流れの逆向き、渓流なら下流側の隣から j へ)
+  const upDir = (j) => {
+    if (j === dam || rec[j] < 0) return [-dfx, -dfy];
+    const dx = (j % W) - (rec[j] % W), dy = ((j / W) | 0) - ((rec[j] / W) | 0);
+    const L = Math.hypot(dx, dy) || 1;
+    return [dx / L, dy / L];
+  };
+  const list = [];
+  const stack = [dam];
+  chMark[dam] = gen; lch[dam] = 0;
+  while (stack.length) {
+    const c = stack.pop();
+    const onCh = chMark[c] === gen;
+    for (let k = donorStart[c]; k < donorStart[c + 1]; k++) {
+      const d = donors[k];
+      if (chMark[d] === gen || entryMark[d] === gen) continue;
+      if (isCh[d] && onCh) {
+        const l = lch[c] + stepLen(ctx, c, d);
+        if (l > lmax) continue;
+        chMark[d] = gen; lch[d] = l;
+        list.push(d);
+        stack.push(d);
+      } else if (!isCh[d]) {
+        // 斜面の流れ筋: 合流点の距離に、合流点での渓流の上流向きに進んだ分だけ足す
+        // (横から入る斜面はほぼ同じ距離、平らな谷底で渓流と平行に流れる筋は上流ほど遠くなる)
+        const ref = onCh ? c : entRef[c];
+        const [ux, uy] = upDir(ref);
+        const step = Math.max(0, ((d % W) - (c % W)) * ux + (((d / W) | 0) - ((c / W) | 0)) * uy) * cell;
+        const l = lch[c] + step;
+        if (!(z[d] < crest + g * l)) continue; // 面より高いセルの先は見ない
+        entryMark[d] = gen; lch[d] = l; entRef[d] = ref;
+        stack.push(d);
+      }
+    }
+  }
+  list.sort((a, b) => lch[a] - lch[b]);
+  return list;
+}
+
+/**
+ * セル i の水が堤軸 (壁) を通って流れるか (堰堤の集水域の中か)。流れ先をたどり、結果を印 (gen / -gen) で覚える。
+ * 堆砂は堰堤の集水域の中だけに入れる (低い鞍部を越えて隣の谷へ広がらないように)。
+ * 堰堤の 1 セルではなく堤軸の線で判定するので、平らな谷底で流れ筋が平行に並んでいても入る。
+ */
+function inCatchment(ctx, i, wallGen, gen) {
+  const cm = ctx.catchMark || (ctx.catchMark = new Int32Array(ctx.n));
+  const path = ctx.catchPath || (ctx.catchPath = []);
+  path.length = 0;
+  let c = i, res;
+  for (;;) {
+    if (ctx.wall[c] === wallGen) { res = gen; break; }
+    if (cm[c] === gen || cm[c] === -gen) { res = cm[c]; break; }
+    path.push(c);
+    c = ctx.rec[c];
+    if (c < 0) { res = -gen; break; }
+  }
+  for (const q of path) cm[q] = res;
+  return res === gen;
+}
+
+/**
+ * 面 top(l) = crest + g·l と、底 bottom(l) = max(z, crest + baseG·l) (baseG が null なら z) の間を、
+ * 渓流のセルから周り (8 方向) へ広げて集める。堤軸の壁は越えない。
+ * 斜面のセルは、広がってきた元の渓流セルの距離 l を引き継ぐ (谷を横に水平に満たす)。
+ */
+function flood(ctx, st, crest, g, baseG, keepCells) {
+  const { W, H, z, valid, edge, wall, mark, queue, lq, chMark, lch, cell } = ctx;
+  const gen = nextGen(ctx);
+  const area = cell * cell;
+  const { list, wallGen, axis, near, dam, catchGen } = st;
+  let qt = 0;
+  // 種 1: 堤軸 (壁) のすぐ上流側のセル (平らな谷底でも堤の幅いっぱいにたまる)
+  // 種 2: 面より低い渓流セル (途中に高まりがあっても先の渓流から始める)
+  const tryPush = (i, l) => {
+    if (mark[i] === gen || wall[i] === wallGen || !valid[i] || !inCatchment(ctx, i, wallGen, catchGen)) return;
+    const top = crest + g * l;
+    const bot = baseG == null ? z[i] : Math.max(z[i], crest + baseG * l);
+    if (top > bot) { mark[i] = gen; queue[qt] = i; lq[qt++] = l; }
+  };
+  for (const w of st.wallCells) {
+    const c = w % W, r = (w / W) | 0;
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      const rr = r + dr, cc = c + dc;
+      if (rr < 0 || cc < 0 || rr >= H || cc >= W) continue;
+      if (dc * axis.fx + dr * axis.fy >= 0) continue; // 上流側だけ
+      const j = rr * W + cc;
+      tryPush(j, chMark[j] === st.chGen || ctx.entryMark[j] === st.chGen ? lch[j]
+        : Math.max(0, -((cc - axis.c) * axis.fx + (rr - axis.r) * axis.fy) * cell));
+    }
+  }
+  for (const i of list) tryPush(i, lch[i]);
+  let V = 0, A = 0, maxD = 0, maxL = 0, truncated = false;
+  const cells = [], depths = [];
+  const c0 = axis.c, r0 = axis.r, fx = axis.fx, fy = axis.fy;
+  for (let qh = 0; qh < qt; qh++) {
+    const i = queue[qh], l = lq[qh];
+    const top = crest + g * l;
+    const bot = baseG == null ? z[i] : Math.max(z[i], crest + baseG * l);
+    const dz = top - bot;
+    V += dz * area; A += area;
+    if (dz > maxD) maxD = dz;
+    if (chMark[i] === st.chGen && l > maxL) maxL = l;
+    if (edge[i]) truncated = true;
+    if (keepCells) { cells.push(i); depths.push(top - z[i]); }
+    const c = i % W, r = (i / W) | 0;
+    for (let dr = -1; dr <= 1; dr++) {
+      const rr = r + dr; if (rr < 0 || rr >= H) continue;
+      for (let dc = -1; dc <= 1; dc++) {
+        if (!dr && !dc) continue;
+        const cc = c + dc; if (cc < 0 || cc >= W) continue;
+        const j = rr * W + cc;
+        if (mark[j] === gen || wall[j] === wallGen) continue;
+        if (!valid[j]) { truncated = true; continue; }
+        // 堰堤のすぐ近くでは、堤軸より下流側へ回り込まない
+        const ux = cc - c0, uy = rr - r0;
+        if (ux * ux + uy * uy < near * near && ux * fx + uy * fy > 0.5) continue;
+        if (!inCatchment(ctx, j, wallGen, catchGen)) continue;
+        // 渓流・斜面の流れ筋の印が無いセル: 広がってきた元の l と、堤軸から上流向きの直線距離の大きい方
+        // (平らな谷底で、堰堤の渓流と平行に別の筋が流れていても、上流ほど面が高くなるようにする)
+        const lj = chMark[j] === st.chGen || ctx.entryMark[j] === st.chGen ? lch[j]
+          : Math.max(l, -(ux * fx + uy * fy) * cell);
+        const tj = crest + g * lj;
+        const bj = baseG == null ? z[j] : Math.max(z[j], crest + baseG * lj);
+        if (!(tj > bj)) continue;
+        mark[j] = gen; queue[qt] = j; lq[qt++] = lj;
+      }
+    }
+  }
+  return { V, A, maxD, maxL, truncated, cells: keepCells ? Int32Array.from(cells) : null, depths: keepCells ? Float32Array.from(depths) : null };
+}
+
+/** 堰堤ごとの共通の下ごしらえ (堤軸・壁・上流の渓流) */
+function prepare(ctx, dam, p) {
+  const zb = ctx.z[dam];
+  const crest = zb + p.height;
+  const si = bedSlopeInfo(ctx, dam, p.slopeWindow);
+  const i0 = si.i0;
+  const ipRaw = i0 * p.ratio;
+  const ip = p.depCap > 0 ? Math.min(ipRaw, p.depCap) : ipRaw;
+  const inorm = Math.min(i0 * p.normalRatio, i0 * 0.5, ip);
+  const wallGen = nextGen(ctx);
+  const ax = damAxis(ctx, dam, crest, p, wallGen);
+  // 堆砂がとどきうる長さ: 面と河床の差が無くなる距離の 3 倍 (最大 5 km)
+  const lmax = Math.min(5000, 3 * p.height / Math.max(i0 - ip, 0.003) + 50);
+  const chGen = nextGen(ctx);
+  const list = upstreamChannels(ctx, dam, chGen, lmax, crest, ip);
+  const near = (Math.max(ax.ends[0], ax.ends[1]) + 10) / ctx.cell;
+  const catchGen = nextGen(ctx);
+  return { zb, crest, si, i0, ip, ipRaw, inorm, ax, st: { list, wallGen, chGen, axis: ax.axis, near, wallCells: ax.wallCells, dam, catchGen } };
+}
+
+/**
+ * 堰堤を地点 dam に置いたときの計算。
+ *  - 透過型: 計画捕捉量 = 現渓床と計画堆砂勾配の面の間 (p.40 図-13)
+ *  - 不透過型: 計画捕捉量 = 平常時堆砂勾配の面と計画堆砂勾配の面の間。
+ *    除石で確保する場合は、現渓床と平常時堆砂面の間を計画堆積量として加える (p.47)。
+ */
+export function evalDam(ctx, dam, opt = {}) {
+  const p = { ...DEFAULTS, ...opt };
+  const area = ctx.cell * ctx.cell;
+  const P = prepare(ctx, dam, p);
+  const { zb, crest, i0, ip, inorm, ax, st } = P;
+  // 計画堆砂勾配の面より下の全体 (現渓床から)
+  const full = flood(ctx, st, crest, ip, null, p.keepCells);
+  let capture, deposit, normal = null;
+  if (p.damType === 'open') {
+    capture = full.V; deposit = 0;
+  } else {
+    normal = flood(ctx, st, crest, inorm, null, p.keepCells);
+    capture = Math.max(0, full.V - normal.V);
+    deposit = p.removal ? normal.V : 0;
+  }
+  const Vtrap = capture + deposit;
+  return {
+    dam, zb, crest, height: p.height, ratio: p.ratio, damType: p.damType, removal: p.removal,
+    i0, idep: ip, inorm, depCapped: ip < P.ipRaw, slopeDeg: Math.atan(i0) * 180 / Math.PI,
+    slopeInfo: P.si,
+    Vtrap, capture, deposit, Vfull: full.V, Vnormal: normal ? normal.V : 0,
+    Atrap: full.A, maxDepth: full.maxD, length: full.maxL,
+    truncated: full.truncated,
+    Vdam: ax.Vdam, crestLength: ax.ends[0] + ax.ends[1], open: ax.open, edge: ax.edge, notClosed: ax.notClosed,
+    efficiency: ax.Vdam > 0 ? Vtrap / ax.Vdam : 0,
+    axis: ax.axis,
+    catchment: ctx.acc[dam] * area,
+    cells: full.cells, depths: full.depths,
+    normalCells: normal ? normal.cells : null, normalDepths: normal ? normal.depths : null,
+  };
+}
+
+/**
+ * 流れてきた土砂がたまる様子 (表示用)。
+ *  - 透過型・除石あり: 計画堆砂勾配のまま、堰堤の位置での高さ h が 0→H と上がる
+ *  - 不透過型 (除石なし): 平常時堆砂面の上に、勾配 g が 平常時→計画 と急になっていく
+ * 体積の表を作り、流入量からその段階を逆算する。
+ */
+export function fillTable(ctx, dam, opt = {}, levels = 24) {
+  const p = { ...DEFAULTS, ...opt };
+  const P = prepare(ctx, dam, p);
+  const mode = p.damType === 'closed' && !p.removal ? 'grad' : 'height';
+  const xs = [0], vs = [0];
+  for (let k = 1; k <= levels; k++) {
+    const t = k / levels;
+    xs.push(t);
+    vs.push(fillAt(ctx, P, mode, t, false).V);
+  }
+  return { mode, xs, vs, p };
+}
+
+function fillAt(ctx, P, mode, t, keep) {
+  const { zb, crest, ip, inorm, st } = P;
+  if (mode === 'grad') return flood(ctx, st, crest, inorm + (ip - inorm) * t, inorm, keep);
+  const h = (crest - zb) * t;
+  return flood(ctx, st, zb + h, ip, null, keep);
+}
+
+/** 表から、体積 Vin がたまる段階 t (0〜1) を返す */
+export function fillParam(table, Vin) {
+  const { xs, vs } = table;
+  if (!(Vin > 0)) return 0;
+  for (let k = 1; k < vs.length; k++) {
+    if (vs[k] >= Vin) {
+      const a = vs[k - 1], b = vs[k];
+      return xs[k - 1] + (xs[k] - xs[k - 1]) * (b > a ? (Vin - a) / (b - a) : 1);
+    }
+  }
+  return 1;
+}
+
+/** 段階 t のたまり方 (表示用のセルと厚さ) */
+export function fillSurface(ctx, dam, opt, mode, t) {
+  const p = { ...DEFAULTS, ...opt };
+  const P = prepare(ctx, dam, p);
+  return fillAt(ctx, P, mode, t, true);
+}
+
+/** 地点 i の近く (radius m) で、いちばん近い渓流セルを探す */
+export function snapToChannel(ctx, i, radius = 20) {
+  const { W, H, isCh, acc, cell } = ctx;
+  const R = Math.ceil(radius / cell);
+  const c0 = i % W, r0 = (i / W) | 0;
+  let best = -1, bs = Infinity;
+  for (let dr = -R; dr <= R; dr++) {
+    for (let dc = -R; dc <= R; dc++) {
+      const r = r0 + dr, c = c0 + dc;
+      if (r < 0 || c < 0 || r >= H || c >= W) continue;
+      const j = r * W + c;
+      if (!isCh[j]) continue;
+      // 近さ優先、同程度なら集水量の大きい方
+      const s = Math.hypot(dr, dc) - 0.1 * Math.log(acc[j]);
+      if (s < bs) { bs = s; best = j; }
+    }
+  }
+  return best;
+}
+
+/** 地点から本川沿いの下流端〜上流端の流路セル列 (下流→上流) */
+export function channelProfile(ctx, i) {
+  const down = [];
+  let cur = i;
+  while (ctx.rec[cur] >= 0 && ctx.isCh[ctx.rec[cur]]) { cur = ctx.rec[cur]; down.push(cur); }
+  down.reverse();
+  const up = [i];
+  cur = i;
+  for (;;) { const d = mainDonor(ctx, cur); if (d < 0 || !ctx.isCh[d]) break; up.push(d); cur = d; }
+  const cellsArr = down.concat(up);
+  const dist = new Float32Array(cellsArr.length);
+  for (let k = 1; k < cellsArr.length; k++) dist[k] = dist[k - 1] + stepLen(ctx, cellsArr[k - 1], cellsArr[k]);
+  return { cells: cellsArr, dist, index: down.length };
+}
+
+/**
+ * 本川に沿って every m ごとに堰堤を置いて評価する (最適位置探索)。
+ * onProgress(k, total) を呼びながら少しずつ進めるため async。
+ * isCancelled() が true を返したら途中でやめて null を返す。
+ */
+export async function scanChannel(ctx, profile, opt = {}, every = 10, onProgress, isCancelled) {
+  const res = [];
+  let next = 0;
+  const total = profile.cells.length;
+  let t0 = Date.now();
+  for (let k = 0; k < total; k++) {
+    if (profile.dist[k] < next) continue;
+    next = profile.dist[k] + every;
+    const r = evalDam(ctx, profile.cells[k], { ...opt, keepCells: false });
+    r.s = profile.dist[k];
+    res.push(r);
+    if (Date.now() - t0 > 30) { // 画面を固めない
+      if (onProgress) onProgress(k, total);
+      await new Promise((ok) => setTimeout(ok, 0));
+      if (isCancelled && isCancelled()) return null;
+      t0 = Date.now();
+    }
+  }
+  return res;
+}
+
+/** 探索の候補に使えるか (堤が閉じていて、範囲の端で切れていない) */
+export const usableResult = (r) => !r.open && !r.truncated && r.Vdam > 0;
+
+/** 評価列から、互いに minGap m 以上離れた上位 n 地点を選ぶ */
+export function pickBest(results, n = 3, minGap = 150, key = 'efficiency', filter = usableResult) {
+  const sorted = results.filter(filter).sort((a, b) => b[key] - a[key]);
+  const out = [];
+  for (const r of sorted) {
+    if (out.every((o) => Math.abs(o.s - r.s) >= minGap)) out.push(r);
+    if (out.length >= n) break;
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ 土砂の出どころ
+export const SOURCE_CLASSES = [
+  { key: 'other', label: '集水域 (その他)', color: [235, 240, 245] },
+  { key: 'bedSteep', label: '渓床 15°以上 (土石流の発生区間の目安)', color: [215, 48, 31] },
+  { key: 'bedGentle', label: '渓床 15°未満 (流下・堆積区間)', color: [70, 140, 220] },
+  { key: 'wetSteep', label: '水が集まる急斜面 (表層崩壊の起点候補)', color: [150, 70, 190] },
+  { key: 'steep', label: '30°以上の急斜面 (崩れやすい)', color: [250, 140, 50] },
+  { key: 'gully', label: '削る力の強い小さな谷 (SPI上位)', color: [250, 215, 70] },
+];
+
+/** 渓床勾配による区間の呼び名 (指針 図-2: 2°, 10°, 15°, 20°) */
+export function sectionName(deg) {
+  if (deg >= 20) return '土石流の発生区間';
+  if (deg >= 15) return '発生・流下区間';
+  if (deg >= 10) return '流下区間';
+  if (deg >= 2) return '堆積区間';
+  return '掃流区間';
+}
+
+/** セルの勾配 (tan)。無効な隣は使わない */
+export function cellSlope(ctx, i) {
+  const { W, H, z, cell, valid } = ctx;
+  const c = i % W, r = (i / W) | 0;
+  const ok = (j) => valid[j] === 1;
+  const cl = c > 0 && ok(i - 1) ? i - 1 : i, cr = c < W - 1 && ok(i + 1) ? i + 1 : i;
+  const ru = r > 0 && ok(i - W) ? i - W : i, rd = r < H - 1 && ok(i + W) ? i + W : i;
+  const gx = cr !== cl ? (z[cr] - z[cl]) / ((cr - cl) * cell) : 0;
+  const gy = rd !== ru ? (z[rd] - z[ru]) / (((rd - ru) / W) * cell) : 0;
+  return Math.hypot(gx, gy);
+}
+
+/** SPI と TWI の「上位」のしきい値を、有効セルから間引いて求める */
+export function indexThresholds(ctx, spiPct = 0.95, twiPct = 0.9) {
+  const { n, acc, cell, valid } = ctx;
+  const m = Math.min(n, 200000), step = n / m;
+  const spi = [], twi = [];
+  for (let k = 0; k < m; k++) {
+    const i = Math.floor(k * step);
+    if (!valid[i] || !(acc[i] > 0)) continue;
+    const t = cellSlope(ctx, i), As = acc[i] * cell;
+    spi.push(Math.log(As * Math.max(t, 1e-4)));
+    twi.push(Math.log(As / Math.max(t, 1e-3)));
+  }
+  spi.sort((a, b) => a - b); twi.sort((a, b) => a - b);
+  ctx.spiThr = spi.length ? spi[Math.floor(spi.length * spiPct)] : Infinity;
+  ctx.twiThr = twi.length ? twi[Math.floor(twi.length * twiPct)] : Infinity;
+  return { spi: ctx.spiThr, twi: ctx.twiThr };
+}
+
+/**
+ * LP の地形から渓床の幅 Bd を推定する (参考値)。
+ * 指針 p.14「渓流断面における渓岸斜面の角度の変化 … を参考に山腹と渓床堆積土砂を区分」を地形で近似:
+ * 流れに直角な断面を左右へたどり、横断勾配 (上り・下りとも) が bankDeg を超えるか、
+ * 河床との高さの差が maxRise m を超えた所までを渓床とみなす。
+ * 片側でも maxHalf m まで切れ目がなければ「推定できない」(ok=false)。
+ */
+export function bedWidthAt(ctx, i, bankDeg = 15, maxRise = 0.5, maxHalf = 40) {
+  const { W, cell } = ctx;
+  const [fx, fy] = flowDirection(ctx, i, 10);
+  const ax = -fy, ay = fx, c0 = i % W, r0 = (i / W) | 0;
+  const zb = ctx.z[i], tb = Math.tan(bankDeg * Math.PI / 180), ds = 0.5;
+  let width = 0, ok = true;
+  for (const sg of [1, -1]) {
+    let prev = zb, s = ds, hit = false;
+    for (; s <= maxHalf; s += ds) {
+      const zz = sampleZ(ctx, c0 + sg * ax * s / cell, r0 + sg * ay * s / cell);
+      if (zz !== zz) { hit = true; break; }
+      if (Math.abs(zz - prev) / ds > tb || Math.abs(zz - zb) > maxRise) { hit = true; break; }
+      prev = zz;
+    }
+    if (!hit) ok = false;
+    width += s - ds;
+  }
+  return { width: Math.max(cell, width), ok };
+}
+
+/** 渓流セルの Bd (結果を覚えておく。推定できないものは負の値で覚える) */
+function bedWidthCached(ctx, i) {
+  let v = ctx.bdCache[i];
+  if (v !== v) { const b = bedWidthAt(ctx, i); v = b.ok ? b.width : -b.width; ctx.bdCache[i] = v; }
+  return v;
+}
+
+/**
+ * 地点 dam の集水域 (上流で水が流れ込む範囲全部) を求め、
+ *  - 各セルを「土砂の出どころ」の種類に分ける
+ *  - L_dy11: 計算地点〜1次谷等の最上流端の渓流長 (支流を含む、堰堤より上流だけ) (p.14 式(2))
+ *  - L_dy12: 0次谷の長さ = 0次谷の谷筋 (集水面積 zeroArea 以上の非渓流) の長さ
+ *            + 各谷筋の最上端から分水嶺までの最長の道筋。支渓も加える (p.17-18 式(4))
+ *  - Bd の LP 推定 (区間の長さで重み付け)
+ */
+export function catchmentSources(ctx, dam, opt = {}) {
+  const zeroArea = opt.zeroArea ?? 1000; // m2
+  if (ctx.spiThr === undefined) indexThresholds(ctx);
+  const { donorStart, donors, isCh, acc, cell, z, rec, edge } = ctx;
+  const a1 = cell * cell, zeroThr = zeroArea / a1;
+  const cells = [dam];
+  for (let h = 0; h < cells.length; h++) {
+    const c = cells[h];
+    for (let k = donorStart[c]; k < donorStart[c + 1]; k++) cells.push(donors[k]);
+  }
+  if (!ctx.srcDist) { ctx.srcDist = new Float32Array(ctx.n); ctx.srcUp = new Float32Array(ctx.n); }
+  const dist = ctx.srcDist, up = ctx.srcUp;
+  dist[dam] = 0;
+  const cls = new Uint8Array(cells.length);
+  const area = new Float64Array(SOURCE_CLASSES.length);
+  const chLen = { bedSteep: 0, bedGentle: 0 };
+  const deg30 = Math.tan(30 * Math.PI / 180), deg20 = Math.tan(20 * Math.PI / 180), deg15 = Math.tan(15 * Math.PI / 180);
+  let zmax = -Infinity, far = 0, truncated = false;
+  // 堰堤までの流れの距離 (上流ほど後に出てくるので、前から順に足せる)
+  for (let k = 1; k < cells.length; k++) {
+    const i = cells[k], r = rec[i];
+    dist[i] = dist[r] + stepLen(ctx, i, r);
+  }
+  for (let k = 0; k < cells.length; k++) {
+    const i = cells[k], t = cellSlope(ctx, i), As = acc[i] * cell;
+    if (edge[i]) truncated = true;
+    let c = 0;
+    if (isCh[i]) {
+      // 渓床は局所勾配がばらつくので、流路沿いの勾配で判定
+      const r = rec[i];
+      const bt = r >= 0 ? Math.max(0, (z[i] - z[r]) / stepLen(ctx, i, r)) : t;
+      const sm = 0.5 * (bt + Math.min(t, bt * 2 + 0.05));
+      c = sm >= deg15 ? 1 : 2;
+      if (r >= 0 && i !== dam) chLen[c === 1 ? 'bedSteep' : 'bedGentle'] += stepLen(ctx, i, r);
+    } else if (t >= deg20 && Math.log(As / Math.max(t, 1e-3)) >= ctx.twiThr) c = 3;
+    else if (t >= deg30) c = 4;
+    else if (Math.log(As * Math.max(t, 1e-4)) >= ctx.spiThr) c = 5;
+    cls[k] = c;
+    area[c] += a1;
+    if (z[i] > zmax) zmax = z[i];
+    if (dist[i] > far) far = dist[i];
+  }
+  // 0次谷と Bd
+  let L12valley = 0, L12head = 0, zeroHeads = 0, heads = 0;
+  let bdOkSum = 0, bdOkLen = 0, bdBadLen = 0;
+  const bdList = [];
+  for (let k = cells.length - 1; k >= 0; k--) {
+    const i = cells[k];
+    let m = 0, hasChDonor = false, hasZeroDonor = false;
+    for (let q = donorStart[i]; q < donorStart[i + 1]; q++) {
+      const d = donors[q];
+      if (isCh[d]) { hasChDonor = true; continue; }
+      if (acc[d] >= zeroThr) hasZeroDonor = true;
+      const v = up[d] + stepLen(ctx, d, i);
+      if (v > m) m = v;
+    }
+    up[i] = isCh[i] ? 0 : m;
+    const isZero = !isCh[i] && acc[i] >= zeroThr;
+    if (isZero) {
+      L12valley += stepLen(ctx, i, rec[i]);
+      if (!hasZeroDonor) { L12head += m; zeroHeads++; }
+    }
+    if (isCh[i] && !hasChDonor) {
+      heads++;
+      if (!hasZeroDonor) { L12head += m; zeroHeads++; } // 渓流の最上端から直接分水嶺へ
+    }
+    if (isCh[i] && i !== dam) {
+      const L = stepLen(ctx, i, rec[i]);
+      const b = bedWidthCached(ctx, i);
+      if (b > 0) { bdOkSum += b * L; bdOkLen += L; bdList.push(b); } else bdBadLen += L;
+    }
+  }
+  bdList.sort((a, b) => a - b);
+  const q = (f) => (bdList.length ? bdList[Math.min(bdList.length - 1, Math.floor(bdList.length * f))] : 0);
+  return {
+    dam, cells: Int32Array.from(cells), cls, area: Array.from(area), chLen,
+    total: cells.length * a1, relief: zmax - z[dam], farthest: far, truncated,
+    L11: chLen.bedSteep + chLen.bedGentle,
+    L12: L12valley + L12head, L12valley, L12head, heads, zeroHeads, zeroArea,
+    chThreshold: ctx.chThreshold,
+    bdMean: bdOkLen > 0 ? bdOkSum / bdOkLen : 0, bdOkLen, bdBadLen, bdOkSum,
+    bdMedian: q(0.5), bdP10: q(0.1), bdP90: q(0.9),
+  };
+}
+
+/** 地点 i から流れに沿って下り、dam に届くならその経路を返す */
+export function flowPathTo(ctx, i, dam, maxSteps = 100000) {
+  const path = [i];
+  let cur = i, L = 0;
+  for (let k = 0; k < maxSteps && cur !== dam; k++) {
+    const r = ctx.rec[cur];
+    if (r < 0) return null;
+    L += stepLen(ctx, cur, r); cur = r; path.push(cur);
+  }
+  return cur === dam ? { path, length: L, drop: ctx.z[i] - ctx.z[dam] } : null;
+}
+
+// ------------------------------------------------------------------ 流出土砂量
+// 国総研資料 第904号 (H28) による。
+//   流出土砂量 = min(V_dy1, V_dy2)                                 … p.14
+//   V_dy1 = V_dy11 + V_dy12  (移動可能土砂量)                       … 式(1)
+//   V_dy11 = B_d × D_e × L_dy11  (計算地点〜1次谷等の最上流端)        … 式(2)(3)
+//   V_dy12 ≒ Σ B_d × D_e × L_dy12 (0次谷: 1次谷最上端〜分水嶺、支渓を含む) … 式(4)(5)
+//            または調査で推定した崩壊土砂量 (1-1)
+//   V_dy2 = 10^3 P_p A / (1-K_v) × C_d/(1-C_d) × K_f2  (運搬可能土砂量)  … 式(6)
+//   計画基準点で 1,000 m3 以下なら 1,000 m3。補助基準点には適用しない     … p.11
+export const OUTFLOW_DEFAULTS = {
+  rain24: 300,      // 計画規模の24時間雨量 P_p (mm)
+  bdMode: 'manual', // 'manual' = 入力値 (指針: 現地調査で推定) / 'dem' = LP から推定 (参考)
+  bedWidth: 5,      // B_d 入力値 (m)
+  bedDepth: 1.0,    // D_e (m)  指針に標準値なし。事例 0.7〜3.9 m (p.16)
+  zeroWidth: 2,     // 0次谷の B_d (m)
+  zeroDepth: 0.5,   // 0次谷の D_e (m)
+  zeroArea: 1000,   // 0次谷の谷筋とみなす集水面積 (m2)
+  slideMode: 'zero',// 'zero' = 0次谷の式(4) / 'survey' = 調査値 / 'none'
+  slideSurvey: 0,   // 調査で推定した崩壊土砂量 (m3)
+  baseMin: false,   // 計画基準点として 1,000 m3 の下限を使う (堰堤地点=補助基準点では使わない)
+  voids: 0.4,       // 空隙率 K_v (0.4 程度)
+  phi: 35,          // 内部摩擦角 φ (一般に 35°)
+  sigma: 2600,      // 礫の密度 σ
+  rho: 1200,        // 泥水の密度 ρ (指針の記号説明では「水の密度 1,200 程度」)
+  cStar: 0.6,       // 容積濃度 C*
+};
+
+/** 流出土砂量の入力の確認。おかしい値があればその説明の配列を返す */
+export function validateOutflow(o) {
+  const e = [];
+  const fin = (k) => Number.isFinite(o[k]);
+  if (!fin('rain24') || o.rain24 <= 0) e.push('24時間雨量は正の値');
+  if (!fin('bedWidth') || o.bedWidth <= 0) e.push('B_d は正の値');
+  if (!fin('bedDepth') || o.bedDepth < 0) e.push('D_e は 0 以上');
+  if (!fin('zeroWidth') || o.zeroWidth < 0 || !fin('zeroDepth') || o.zeroDepth < 0) e.push('0次谷の B_d・D_e は 0 以上');
+  if (!fin('slideSurvey') || o.slideSurvey < 0) e.push('崩壊土砂量は 0 以上');
+  if (!fin('voids') || o.voids <= 0 || o.voids >= 1) e.push('空隙率は 0〜1 の間');
+  if (!fin('phi') || o.phi <= 10 || o.phi >= 60) e.push('内部摩擦角は 10〜60°');
+  if (!fin('sigma') || !fin('rho') || o.sigma <= o.rho || o.rho <= 0) e.push('σ > ρ > 0');
+  if (!fin('cStar') || o.cStar * 0.9 < 0.3 || o.cStar * 0.9 >= 1) e.push('C* は 0.34〜1.1 (0.9C* が 0.30 以上 1 未満)');
+  return e;
+}
+
+/** 土石流濃度 C_d (式(12)、下限 0.30・上限 0.9C*) */
+export function debrisConcentration(tanTheta, o) {
+  const tp = Math.tan(o.phi * Math.PI / 180);
+  const cd = tanTheta >= tp ? Infinity : (o.rho * tanTheta) / ((o.sigma - o.rho) * (tp - tanTheta));
+  return Math.min(0.9 * o.cStar, Math.max(0.3, cd));
+}
+
+/** 流出補正率 K_f2 (図-7、流域面積 A km²、0.1〜0.5。100 km² 以上は 0.1) */
+export function outflowCorrection(Akm2) {
+  if (Akm2 >= 100) return 0.1;
+  const f = 0.05 * (Math.log10(Akm2) - 2.0) ** 2 + 0.05;
+  return Math.min(0.5, Math.max(0.1, f));
+}
+
+/** 集水域の解析結果 src と現渓床勾配から流出土砂量を求める */
+export function outflowVolume(src, tanTheta, opt = {}) {
+  const o = { ...OUTFLOW_DEFAULTS, ...opt };
+  const errors = validateOutflow(o);
+  if (!Number.isFinite(tanTheta)) errors.push('渓床勾配が求められない');
+  if (errors.length) return { error: errors, o };
+  const L11 = src.L11;
+  // B_d: LP 推定なら、推定できた区間は区間ごとの幅、できなかった区間は推定できた区間の平均幅
+  let Bd, Vbed;
+  if (o.bdMode === 'dem' && src.bdOkLen > 0) {
+    Bd = src.bdMean;
+    Vbed = (src.bdOkSum + src.bdBadLen * src.bdMean) * o.bedDepth;
+  } else {
+    Bd = o.bedWidth;
+    Vbed = o.bedWidth * o.bedDepth * L11;
+  }
+  let Vslide = 0;
+  if (o.slideMode === 'zero') Vslide = o.zeroWidth * o.zeroDepth * src.L12;
+  else if (o.slideMode === 'survey') Vslide = o.slideSurvey;
+  const Vmovable = Vbed + Vslide;
+  const A = src.total / 1e6;
+  const Cd = debrisConcentration(tanTheta, o);
+  const fr = outflowCorrection(A);
+  const Vcarry = (1e3 * o.rain24 * A / (1 - o.voids)) * (Cd / (1 - Cd)) * fr;
+  const Vraw = Math.min(Vmovable, Vcarry);
+  const V = o.baseMin ? Math.max(1000, Vraw) : Vraw;
+  return {
+    V, Vraw, minApplied: V > Vraw, Vmovable, Vbed, Vslide, L11, L12: src.L12, Bd,
+    bdFallback: o.bdMode === 'dem' && !(src.bdOkLen > 0),
+    Vcarry, Cd, fr, A, limitedBy: Vmovable <= Vcarry ? 'movable' : 'carry', o, truncated: src.truncated,
+  };
+}
