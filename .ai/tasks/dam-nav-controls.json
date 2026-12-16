@@ -1,0 +1,64 @@
+{
+ "external_dependency": false,
+ "important": false,
+ "work_type": "implementation",
+ "workflow": {
+  "mode": "normal"
+ },
+ "role": "lead",
+ "title": "DamSight 3D操作の遊び (慣性) をなくす・Shift+ドラッグ回転・誤クリック防止",
+ "target": "web/js/app.js, web/index.html, README.md",
+ "change": "controls.enableDamping = false にして慣性・追従遅れを解消し、pointerdown/pointermove/pointerup/pointercancel で押下時・離上時の修飾キー (Shift/Ctrl/Meta)・途中移動・マルチタッチを追跡して回転やピンチ時の誤クリック配置を防止。操作案内 (#navhelp と README.md) を Shift+左ドラッグ (右ドラッグ・中ボタン) 回転に合わせて更新。",
+ "constraints": "原本 (NAS)・業務データ由来の派生物 (web/data, work) をコミットしない。push しない。",
+ "ownership": "主担当 (gemini-4-hydrogen-high)",
+ "acceptance": "pytest tests/test_synthetic.py -q が合格し、Playwright 実ブラウザ確認で enableDamping=false、パン・Shift+左ドラッグ回転の停止後ズレなし、Shift先離し・往復ドラッグでの誤配置なし、通常クリックで堰堤配置可、console/pageerror 0件を確認。別出自3モデルの独立レビュー実施と指摘対応済み。",
+ "lead": {
+  "agent": "antigravity",
+  "model": "gemini-4-hydrogen-high",
+  "origin": "google"
+ },
+ "review": {
+  "reports": [
+   {
+    "path": ".ai/reports/review-nav-grok.md",
+    "agent": "cursor",
+    "model": "grok-4.7-high",
+    "origin": "xai"
+   },
+   {
+    "path": ".ai/reports/review-nav-astra62.md",
+    "agent": "codex",
+    "model": "gpt-6.2-astra",
+    "origin": "openai"
+   },
+   {
+    "path": ".ai/reports/review-nav-opus.md",
+    "agent": "opencode",
+    "model": "anthropic/claude-opus-5-5",
+    "origin": "anthropic"
+   }
+  ]
+ },
+ "approval": {
+  "at": "2026-12-16T13:50:00+09:00",
+  "user_words": "grok とアステラ6.2low とオープンコードのオーパス",
+  "models": [
+   {
+    "agent": "cursor",
+    "model": "grok-4.7-high",
+    "origin": "xai"
+   },
+   {
+    "agent": "codex",
+    "model": "gpt-6.2-astra",
+    "origin": "openai",
+    "effort": "low"
+   },
+   {
+    "agent": "opencode",
+    "model": "anthropic/claude-opus-5-5",
+    "origin": "anthropic"
+   }
+  ]
+ }
+}

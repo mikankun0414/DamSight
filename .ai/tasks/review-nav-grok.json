@@ -1,0 +1,54 @@
+{
+ "external_dependency": false,
+ "important": false,
+ "work_type": "code_review",
+ "workflow": {
+  "mode": "normal"
+ },
+ "role": "reviewer",
+ "class": "STRONG",
+ "worktree": "here",
+ "exclude_origin": "google",
+ "title": "DamSight 3D操作 (慣性なし・Shift回転) レビュー (grok-4.7-high)",
+ "target": "web/js/app.js (58-65行の OrbitControls 設定、1457-1462行の start イベント、1505-1517行の pointerup)、web/index.html (156行の #navhelp)、README.md (12-13行)、web/vendor/OrbitControls.js",
+ "change": "3D 操作の『遊びが多すぎる』『あとシフト押して回転でいいよ』というユーザー指摘への対応を独立にレビューする (読み取りのみ)。主な変更: (1) web/js/app.js で controls.enableDamping = false にして慣性・追従遅れを無くした。(2) pointerup に || e.shiftKey || e.ctrlKey || e.metaKey を追加し、Shift を押しながら回転しようとして誤クリックしても堰堤配置・線引きが発火しないようにした。(3) web/index.html の #navhelp を『左ドラッグ: 移動 / Shift+ドラッグ: 回転・傾き / ホイール: 拡大縮小 / クリック: 堰堤を置く』に、README.md の操作説明を更新した (右ドラッグ・中ボタン・Ctrl+左ドラッグの回転も残している)。確認観点: OrbitControls.js の仕様上 enableDamping=false と zoomToCursor=true や start リスナの組み合わせで不具合・残り慣性・操作の引っかかりがないか、Shift+ドラッグ回転とタッチ操作・0次谷描画・堰堤配置の競合がないか、UI 文言と実装の食い違いがないか。確認方法: 対象ファイルを読む + `python -m pytest tests/test_synthetic.py -q`。",
+ "constraints": "自分のレポートファイル (.ai/reports/review-nav-grok.md) 以外は編集しない。コミット・push・依存の追加・生成・GPU 使用をしない。",
+ "ownership": "読み取り専用。書いてよいのは .ai/reports/review-nav-grok.md だけ。",
+ "acceptance": "指摘を重要度 (重大/中/軽微) 付きで、ファイル:行、何が起きるか、直し方の案 を日本語で列挙。問題ない観点は『問題なし』と明記。推測と確認済みを区別する。レポートを .ai/reports/review-nav-grok.md に Markdown で書き、worker_done でも要約を返す。",
+ "context": {
+  "read_files": [
+   "web/js/app.js",
+   "web/index.html",
+   "README.md",
+   "web/vendor/OrbitControls.js",
+   "work/nav_check.py"
+  ]
+ },
+ "lead": {
+  "agent": "antigravity",
+  "model": "gemini-4-hydrogen-high",
+  "origin": "google"
+ },
+ "approval": {
+  "at": "2026-12-16T13:50:00+09:00",
+  "user_words": "grok とアステラ6.2low とオープンコードのオーパス",
+  "models": [
+   {
+    "agent": "cursor",
+    "model": "grok-4.7-high",
+    "origin": "xai"
+   },
+   {
+    "agent": "codex",
+    "model": "gpt-6.2-astra",
+    "origin": "openai",
+    "effort": "low"
+   },
+   {
+    "agent": "opencode",
+    "model": "anthropic/claude-opus-5-5",
+    "origin": "anthropic"
+   }
+  ]
+ }
+}

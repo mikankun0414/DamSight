@@ -56,10 +56,10 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xcfdbe3);
 const camera = new THREE.PerspectiveCamera(45, 1, 5, 50000);
 const controls = new OrbitControls(camera, canvas);
-controls.enableDamping = true;
+controls.enableDamping = false; // 慣性 (遊び) なし: 止めたらすぐ止まる
 controls.maxPolarAngle = Math.PI * 0.49;
-// 操作は Google マップ・Google Earth と同じ: 左ドラッグで移動 (地面をつかんで動かす)、
-// 右ドラッグ (または Ctrl / Shift + 左ドラッグ、中ボタン) で回転・傾き、ホイールでマウスの位置へ拡大縮小。
+// 操作: 左ドラッグで移動 (地面をつかんで動かす)、
+// Shift + 左ドラッグ (または右ドラッグ・中ボタン・Ctrl + 左ドラッグ) で回転・傾き、ホイールでマウスの位置へ拡大縮小。
 // スマホ・タブレット: 1 本指で移動、2 本指でつまんで拡大縮小・回転
 controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.ROTATE };
 controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
@@ -1502,10 +1502,28 @@ function endDraw(save) {
   else $('zcBox').hidden = true;
 }
 
+const activePts = new Set();
 let down = null;
-canvas.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
+canvas.addEventListener('pointerdown', (e) => {
+  activePts.add(e.pointerId);
+  if (activePts.size > 1 || e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey) {
+    if (down) down.ok = false;
+    else down = { id: e.pointerId, x: e.clientX, y: e.clientY, ok: false };
+    return;
+  }
+  down = { id: e.pointerId, x: e.clientX, y: e.clientY, ok: true };
+});
+canvas.addEventListener('pointercancel', (e) => {
+  activePts.delete(e.pointerId);
+  if (down && down.id === e.pointerId) down.ok = false;
+  if (activePts.size === 0) down = null;
+});
 canvas.addEventListener('pointerup', (e) => {
-  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4 || e.button !== 0) return;
+  activePts.delete(e.pointerId);
+  const d = down;
+  if (activePts.size === 0) down = null;
+  if (!d || !d.ok || d.id !== e.pointerId || e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey) return;
+  if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;
   const i = pick(e); if (i < 0) return;
   if (drawing) {
     if (!S.active || !S.active.result) { endDraw(false); return; }
@@ -1517,6 +1535,7 @@ canvas.addEventListener('pointerup', (e) => {
 });
 let lastMove = 0;
 canvas.addEventListener('pointermove', (e) => {
+  if (down && down.ok && down.id === e.pointerId && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) down.ok = false;
   if (!S.ctx || performance.now() - lastMove < 60) return;
   lastMove = performance.now();
   const i = pick(e); if (i < 0) return;
