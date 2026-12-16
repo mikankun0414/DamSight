@@ -1262,6 +1262,209 @@ export function sourceShares(ctx, src, out, opt = {}) {
   return { total, Vbed, Vzero, zeroOn, vol, branch, branches, rest, restShare: total > 0 ? rest / total : 0, restN };
 }
 
+/** 0次谷の候補を探す条件 (zeroCandidates) */
+export const ZC_DEFAULTS = {
+  rho: 0.12,         // 等高線の凹み b/a (奥行 ÷ 間口) がこれ以上で「へこんでいる」(指針 図-5)
+  radii: [8, 14, 20],// 間口の半分 R (m)。いくつかの大きさで測って大きいほうを使う
+  minCross: 0.15,    // これより浅い凹み (m) は DEM のばらつきとして見ない
+  minArea: 400,      // 流れ筋とみなす集水面積 (m2)
+  wc: 5,             // 集まり方 = 集水面積 ÷ (セル幅 × 上流の長さ)。平らな斜面の流れ筋は 1 くらい
+  buf: 12,           // 渓流・図-6 の線からこの距離 (m) までは、大きな谷の一部とみなして候補にしない
+  conn: 60,          // 候補の下のはしから渓流までつなぐ長さの上限 (m)
+  minLen: 30,        // 候補にする長さの下限 (へこんだ部分の長さ、m)
+};
+
+/**
+ * 0次谷の候補 (渓流の横から入る浅い谷 = 指針の「支渓」) を地形から探す (表示と選択用。選ぶまでは計算に入れない)。
+ *  - 等高線に沿って左右 ±R の高さの平均と、そこの高さの差 cross を測る。等高線が奥へ b だけ凹んでいると
+ *    cross ≒ b × 勾配 s なので、b / a ≒ cross / (s × 2R)。平らな斜面やすそ野では cross ≒ 0 (候補にならない)
+ *  - 凹んでいて、水が集まり (集水面積と集まり方)、渓流・図-6 の線から離れているセルを「谷の芯」にする
+ *  - 芯の下のはしから、流れに沿って渓流 (または図-6 の線・堤軸) まで conn m 以内ならつなぐ
+ *  - 下流で 1 つにまとまる線の集まりを 1 本の候補にする (渓流までつながらないものは入れない)。長さ = 芯とつなぎの長さ (尾根までは伸ばさない。
+ *    横の 0次谷は凹みの部分だけを数える方針。上のはしから尾根までの分は catchmentSources の L_dy12 で数えている)
+ * 返り値: [{ id (出口のセル), cells (Int32Array、下流から), len, coreLen, maxRho, top (いちばん上のセル) }] 長い順
+ */
+export function zeroCandidates(ctx, src, opt = {}) {
+  const P = { ...ZC_DEFAULTS, ...opt };
+  const { W, H, cell, acc, isCh, rec, z, donorStart, donors } = ctx;
+  const cells = src.cells, N = cells.length, nRoot = src.nRoot || 1;
+  if (!ctx.zcPos || ctx.zcPos.length !== ctx.n) { ctx.zcPos = new Int32Array(ctx.n).fill(-1); }
+  const inC = ctx.zcPos;
+  for (let k = 0; k < N; k++) inC[cells[k]] = k;
+  const at = (i) => (inC[i] >= 0 && inC[i] < N && cells[inC[i]] === i ? inC[i] : -1);
+  try {
+    // 凹みの度合い rho
+    const K = 2, rho = new Float32Array(N);
+    for (let k = nRoot; k < N; k++) {
+      const i = cells[k];
+      if (isCh[i] || src.kind[k] !== 0) continue;
+      const c = i % W, r = (i / W) | 0;
+      const gx = (sampleZ(ctx, c + K, r) - sampleZ(ctx, c - K, r)) / (2 * K * cell);
+      const gy = (sampleZ(ctx, c, r + K) - sampleZ(ctx, c, r - K)) / (2 * K * cell);
+      const sl = Math.hypot(gx, gy);
+      if (!(sl > 0.02)) continue;
+      const tx = -gy / sl, ty = gx / sl;
+      let best = 0;
+      for (const R of P.radii) {
+        const q = R / cell;
+        const za = sampleZ(ctx, c + tx * q, r + ty * q), zb = sampleZ(ctx, c - tx * q, r - ty * q);
+        if (!(za === za && zb === zb)) continue;
+        const cross = (za + zb) / 2 - z[i];
+        if (cross < P.minCross) continue;
+        const v = cross / (sl * 2 * R);
+        if (v > best) best = v;
+      }
+      rho[k] = best;
+    }
+    // 渓流・図-6 の線 (kind 3)・堤軸からの距離 (m)。集水域を囲む四角の中で 2 回なめる (chamfer)
+    let c0 = W, c1 = 0, r0 = H, r1 = 0;
+    for (const i of cells) { const cc = i % W, rr = (i / W) | 0; if (cc < c0) c0 = cc; if (cc > c1) c1 = cc; if (rr < r0) r0 = rr; if (rr > r1) r1 = rr; }
+    const BW = c1 - c0 + 1, BH = r1 - r0 + 1;
+    // すでに数えている所 (渓流・0次谷の谷筋 kind 2・図-6 の線 kind 3・堤軸) を線とみなす
+    const isLine = (k) => k >= 0 && (isCh[cells[k]] || src.kind[k] === 2 || src.kind[k] === 3 || k < nRoot);
+    const dist = new Float32Array(BW * BH).fill(1e9);
+    for (let k = 0; k < N; k++) if (isLine(k)) { const i = cells[k]; dist[(((i / W) | 0) - r0) * BW + (i % W) - c0] = 0; }
+    const D1 = cell, D2 = cell * Math.SQRT2;
+    for (let r = 0; r < BH; r++) for (let c = 0; c < BW; c++) {
+      const j = r * BW + c; let v = dist[j];
+      if (c > 0) v = Math.min(v, dist[j - 1] + D1);
+      if (r > 0) { v = Math.min(v, dist[j - BW] + D1); if (c > 0) v = Math.min(v, dist[j - BW - 1] + D2); if (c < BW - 1) v = Math.min(v, dist[j - BW + 1] + D2); }
+      dist[j] = v;
+    }
+    for (let r = BH - 1; r >= 0; r--) for (let c = BW - 1; c >= 0; c--) {
+      const j = r * BW + c; let v = dist[j];
+      if (c < BW - 1) v = Math.min(v, dist[j + 1] + D1);
+      if (r < BH - 1) { v = Math.min(v, dist[j + BW] + D1); if (c < BW - 1) v = Math.min(v, dist[j + BW + 1] + D2); if (c > 0) v = Math.min(v, dist[j + BW - 1] + D2); }
+      dist[j] = v;
+    }
+    const dAt = (i) => dist[(((i / W) | 0) - r0) * BW + (i % W) - c0];
+    // 上流のいちばん長い道 (渓流は通らない)。cells は下流から並ぶので後ろから
+    const upLen = new Float64Array(N);
+    for (let k = N - 1; k >= 0; k--) {
+      const i = cells[k]; let m = 0;
+      for (let q = donorStart[i]; q < donorStart[i + 1]; q++) {
+        const d = donors[q], kd = at(d);
+        if (kd < 0 || isCh[d]) continue;
+        const v = upLen[kd] + stepLen(ctx, d, i); if (v > m) m = v;
+      }
+      upLen[k] = m;
+    }
+    const a1 = cell * cell, aThr = P.minArea / a1;
+    const hollowNear = (i) => {
+      const c = i % W, r = (i / W) | 0;
+      for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+        const rr = r + dr, cc = c + dc; if (rr < 0 || cc < 0 || rr >= H || cc >= W) continue;
+        const kk = at(rr * W + cc);
+        if (kk >= 0 && rho[kk] >= P.rho) return true;
+      }
+      return false;
+    };
+    const line = new Uint8Array(N); // 1 = 谷の芯、2 = 渓流までのつなぎ
+    for (let k = nRoot; k < N; k++) {
+      const i = cells[k];
+      if (isCh[i] || src.kind[k] !== 0 || acc[i] < aThr) continue;
+      const wc = acc[i] * a1 / (cell * Math.max(upLen[k], cell));
+      if (wc < P.wc || dAt(i) < P.buf) continue;
+      if (hollowNear(i)) line[k] = 1;
+    }
+    for (let k = nRoot; k < N; k++) {
+      if (line[k] !== 1) continue;
+      const kr = at(rec[cells[k]]);
+      if (kr >= 0 && line[kr]) continue;
+      const path = []; let cur = cells[k], L = 0, ok = false;
+      for (;;) {
+        const nx = rec[cur], kn = at(nx);
+        if (nx < 0 || kn < 0) break;
+        if (isLine(kn) || line[kn]) { ok = true; break; }
+        L += stepLen(ctx, cur, nx); if (L > P.conn) break;
+        path.push(kn); cur = nx;
+      }
+      if (ok) for (const kk of path) line[kk] = 2;
+    }
+    // 下流で 1 つにまとまる線の集まりを 1 本の候補に (cells は下流から順なので、流れ先の候補はもう決まっている)
+    const tree = new Int32Array(N).fill(-1), trees = [];
+    for (let k = nRoot; k < N; k++) {
+      if (!line[k]) continue;
+      const i = cells[k], r = rec[i], kr = at(r);
+      if (kr >= 0 && line[kr] && tree[kr] >= 0) tree[k] = tree[kr];
+      else { tree[k] = trees.length; trees.push({ id: i, cells: [], len: 0, coreLen: 0, maxRho: 0, top: i, topUp: -1, joins: isLine(kr) }); }
+      const t = trees[tree[k]], L = stepLen(ctx, i, r);
+      t.cells.push(i); t.len += L; if (line[k] === 1) t.coreLen += L;
+      if (rho[k] > t.maxRho) t.maxRho = rho[k];
+      if (upLen[k] > t.topUp && line[k] === 1) { t.topUp = upLen[k]; }
+      // いちばん上 (出口から流れに沿っていちばん遠い) のセル: 後ろほど上流なので最後のセルで更新
+      t.top = i;
+    }
+    // 渓流 (または図-6 の線・堤軸) まで conn m 以内でつながらない凹みは、支渓ではないので候補にしない
+    const out = trees.filter((t) => t.coreLen >= P.minLen && t.joins).map((t) => ({
+      id: t.id, cells: Int32Array.from(t.cells), len: t.len, coreLen: t.coreLen, maxRho: t.maxRho, top: t.top,
+    }));
+    out.sort((a, b) => b.len - a.len || a.id - b.id);
+    return out;
+  } finally {
+    for (let k = 0; k < N; k++) inC[cells[k]] = -1;
+  }
+}
+
+/**
+ * 選んだ 0次谷の線 (候補や、自分で引いた線) を L_dy12 に足した出どころを返す (src は変えない)。
+ * lines: [{ cells: セルの並び (線に沿って), kind: 'cand' | 'draw' }]
+ *  - 'cand': 各セルから流れ先 (rec) までの長さを足す (zeroCandidates の len と同じ)
+ *  - 'draw': 並びのとなりどうしの距離を、後ろのセルに足す (引いた線の長さ)
+ * 集水域の外のセル、すでに渓床・0次谷として数えているセル、堤軸のセルは足さない (二重に数えない)。
+ * 足したセルは kind 2 (0次谷の谷筋) になるので、地図・割合・再生のつぶにもそのまま入る。
+ */
+export function withZeroLines(ctx, src, lines) {
+  const { W, rec } = ctx;
+  const N = src.cells.length, nRoot = src.nRoot || 1;
+  if (!ctx.zcPos || ctx.zcPos.length !== ctx.n) ctx.zcPos = new Int32Array(ctx.n).fill(-1);
+  const inC = ctx.zcPos;
+  for (let k = 0; k < N; k++) inC[src.cells[k]] = k;
+  const at = (i) => (i >= 0 && inC[i] >= 0 && inC[i] < N && src.cells[inC[i]] === i ? inC[i] : -1);
+  const kind = src.kind.slice(), seg = src.seg.slice();
+  let added = 0, outside = 0;
+  const perLine = [];
+  try {
+    for (const ln of lines) {
+      let L = 0;
+      const cs = ln.cells;
+      for (let q = 0; q < cs.length; q++) {
+        const i = cs[q], k = at(i);
+        let len;
+        if (ln.kind === 'draw') {
+          if (q === 0) continue;
+          const a = cs[q - 1];
+          len = Math.hypot((i % W) - (a % W), ((i / W) | 0) - ((a / W) | 0)) * ctx.cell;
+        } else len = rec[i] >= 0 ? stepLen(ctx, i, rec[i]) : 0;
+        if (k < 0) { outside += len; continue; }
+        if (k < nRoot || kind[k] !== 0) continue;
+        kind[k] = 2; seg[k] = len; L += len;
+      }
+      added += L; perLine.push(L);
+    }
+  } finally {
+    for (let k = 0; k < N; k++) inC[src.cells[k]] = -1;
+  }
+  return { ...src, kind, seg, L12: src.L12 + added, L12valley: src.L12valley + added, L12added: added, L12addedLines: perLine, L12outside: outside, base: src };
+}
+
+/** 地図の上の点の並び (セル) を、となりどうしが 8 方向でつながるセルの並びにする (引いた線用) */
+export function rasterLine(ctx, pts) {
+  const { W } = ctx;
+  const out = [];
+  for (let q = 0; q < pts.length; q++) {
+    const b = pts[q];
+    if (q === 0) { out.push(b); continue; }
+    const a = pts[q - 1], ca = a % W, ra = (a / W) | 0, cb = b % W, rb = (b / W) | 0;
+    const m = Math.max(Math.abs(cb - ca), Math.abs(rb - ra));
+    for (let s = 1; s <= m; s++) {
+      const i = Math.round(ra + (rb - ra) * s / m) * W + Math.round(ca + (cb - ca) * s / m);
+      if (i !== out[out.length - 1]) out.push(i);
+    }
+  }
+  return out;
+}
+
 /** 地点 i から流れに沿って下り、dam に届くならその経路を返す */
 export function flowPathTo(ctx, i, dam, maxSteps = 100000, targets = null) {
   const path = [i];

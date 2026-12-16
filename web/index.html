@@ -67,6 +67,12 @@
         <div id="srcBox" hidden>
           <label class="row">表示 <select id="srcMode"><option value="calc">土砂が出る場所 (計算に使う所)</option><option value="terrain">地形の色分け (崩れやすい斜面など)</option></select></label>
           <table class="kv" id="srcTable"></table>
+          <div id="zcBox" hidden>
+            <b>0次谷を足す</b> <i class="q" data-h="指針の「支渓がある場合はその長さも加える」の分です。地形から、渓流の横に入る浅い谷 (等高線がへこんで水が集まる所) を候補として黄色の点線で出します。番号をクリックすると足す・外すが切りかわり、足した長さ × 0次谷の幅 × 深さが「上流で動ける土砂」に入ります。長さは、へこんでいる部分から渓流に合流するまでです (尾根までは伸ばしません)。林道の切り土などを拾うこともあるので、航空写真で確かめて選んでください。候補にない所は「線を引く」で自分で足せます。足した谷は地図の上の場所として覚え、その谷が集水域に入るどの堰堤の計算にも入ります (堰堤を動かしても消えません)。">?</i>
+            <p id="zcInfo" class="note"></p>
+            <div class="btns"><button id="zcAll">候補を全部足す</button><button id="zcNone">全部外す</button></div>
+            <div class="btns"><button id="zcDraw">線を引く</button><button id="zcUndo">引いた線を 1 本消す</button></div>
+          </div>
         </div>
         <details>
           <summary>計算の内訳</summary>
@@ -124,7 +130,7 @@
           <select id="oBdMode"><option value="manual">入力する</option><option value="dem">LPから推定 (参考)</option></select></label>
         <label class="row" id="oBdRow">　B<sub>d</sub> (m)<input id="oBd" type="number" min="0.5" max="50" step="0.5" value="5"></label>
         <label class="row"><span>侵食深 D<sub>e</sub> (m) <i class="q" data-h="標準値はありません。調査例では 0.7〜3.9 m (p.16)。">?</i></span><input id="oDe" type="number" min="0" max="10" step="0.1" value="1.0"></label>
-        <label class="row"><span>0次谷・崩壊の土砂 <i class="q" data-h="渓流 (青い線) の上のはしから尾根 (流域のいちばん遠い分水嶺) までの、浅い谷 (0次谷) がくずれる土砂。長さ × 幅 × 深さ (指針 式(4)(5)、図-6)。上のはしごとにいちばん長い 1 本だけで、横から入る浅い谷 (支渓) はまだ入れていません。">?</i></span>
+        <label class="row"><span>0次谷・崩壊の土砂 <i class="q" data-h="渓流 (青い線) の上のはしから尾根 (流域のいちばん遠い分水嶺) までの、浅い谷 (0次谷) がくずれる土砂。長さ × 幅 × 深さ (指針 式(4)(5)、図-6)。上のはしごとにいちばん長い 1 本です。横から入る浅い谷 (支渓) は「土砂の出どころ」の「0次谷を足す」で選んで足せます。">?</i></span>
           <select id="oSlMode"><option value="zero">0次谷の式</option><option value="survey">調査値を入れる</option><option value="none">入れない</option></select></label>
         <label class="row" data-sl="zero">　0次谷の B<sub>d</sub> (m)<input id="oZb" type="number" min="0.5" max="20" step="0.5" value="2"></label>
         <label class="row" data-sl="zero">　0次谷の D<sub>e</sub> (m)<input id="oZd" type="number" min="0" max="5" step="0.1" value="0.5"></label>

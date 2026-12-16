@@ -1,7 +1,7 @@
 // 土砂の出どころ (流出土砂量の計算に使う場所) を場所ごと・谷ごとに分けるテスト
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evalDam, catchmentSources, outflowVolume, sourceShares, stepLen, mainDonor } from '../web/js/core.js';
+import { evalDam, catchmentSources, outflowVolume, sourceShares, stepLen, mainDonor, zeroCandidates, withZeroLines, rasterLine } from '../web/js/core.js';
 import { terrain } from './helpers.mjs';
 
 /** 渓流の上のはし h から、渓流でないセルを通って上流へ行く最長の道の長さ (テスト用に別に数える) */
@@ -236,4 +236,50 @@ test('同じ平らな谷底を並んで流れる流れ筋は 1 本だけ数え�
   assert.ok(on.L11 < off.L11 * 0.7, `L11 ${on.L11} (重なりを数えると ${off.L11})`);
   assert.ok(on.heads <= off.heads);
   assert.equal(on.total, off.total); // 集水面積は変えない
+});
+
+test('0次谷の候補: 渓流の横の浅い谷は見つかり、平らな斜面では見つからない。足すと L_dy12 と出どころの量が増える', () => {
+  // V 字谷 (列 40) の右の斜面に、斜面を下る深さ dep m の溝 (行 150、幅 ±8 行)
+  const Wd = 101, Hd = 300, C = 2;
+  const make = (dep) => terrain(Wd, Hd, C, (r, c) => {
+    let z = 600 - 0.1 * r * C + 0.5 * Math.abs(c - 40) * C;
+    if (c > 46) z -= dep * Math.max(0, 1 - Math.abs(r - 150) / 8);
+    return z;
+  }, 8000);
+  const run = (dep) => {
+    const v = make(dep), damV = 280 * Wd + 40;
+    const rv = evalDam(v, damV, { height: 6 });
+    const s = catchmentSources(v, damV, { roots: rv.axisCells });
+    return { v, s, rv, cs: zeroCandidates(v, s) };
+  };
+  assert.equal(run(0).cs.length, 0, '平らな斜面に候補が出た');
+  const { v, s, rv, cs } = run(2);
+  assert.equal(cs.length, 1);
+  const c = cs[0];
+  assert.ok(c.len > 80 && c.len < 130, `長さ ${c.len}`);
+  for (const i of c.cells) assert.ok(Math.abs(((i / Wd) | 0) - 150) <= 8, '溝の外のセル');
+  // 尾根 (列 100) までは伸ばさない (凹みの部分だけ)
+  assert.ok(Math.max(...Array.from(c.cells, (i) => i % Wd)) < 99);
+  // 足す: L_dy12 が候補の長さだけ増え、流出土砂量 (0次谷の分) と出どころの合計も同じだけ増える
+  const w = withZeroLines(v, s, [{ cells: c.cells, kind: 'cand' }]);
+  assert.ok(rel(w.L12 - s.L12, c.len) < 1e-6, `${w.L12 - s.L12} vs ${c.len}`);
+  assert.ok(rel(w.L12added, c.len) < 1e-6);
+  const o0 = outflowVolume(s, rv.i0), o1 = outflowVolume(w, rv.i0);
+  assert.ok(rel(o1.Vslide - o0.Vslide, c.len * 2 * 0.5) < 1e-6);
+  const sh = sourceShares(v, w, o1);
+  assert.ok(rel(sh.total, o1.Vmovable) < 1e-6, `出どころの合計 ${sh.total} vs ${o1.Vmovable}`);
+  // もとの出どころは変えない。同じ線を 2 回足しても二重に数えない
+  assert.equal(s.L12added, undefined);
+  const w2 = withZeroLines(v, s, [{ cells: c.cells, kind: 'cand' }, { cells: c.cells, kind: 'cand' }]);
+  assert.ok(rel(w2.L12added, c.len) < 1e-6);
+  // 自分で引いた線: 長さはとなりどうしの距離の合計。集水域の外の分は数えない
+  const a = 150 * Wd + 60, b = 150 * Wd + 80;
+  const ln = rasterLine(v, [a, b]);
+  assert.equal(ln.length, 21);
+  const wd = withZeroLines(v, s, [{ cells: ln, kind: 'draw' }]);
+  assert.ok(rel(wd.L12added, 40) < 1e-6, `引いた線 ${wd.L12added}`);
+  // 堰堤より下流 (集水域の外) に引いた線は数えない
+  const outside = withZeroLines(v, s, [{ cells: rasterLine(v, [292 * Wd + 30, 292 * Wd + 50]), kind: 'draw' }]);
+  assert.equal(outside.L12added, 0);
+  assert.ok(outside.L12outside > 30);
 });

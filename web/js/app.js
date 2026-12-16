@@ -5,7 +5,7 @@ import {
   makeContext, setChannelThreshold, evalDam, snapToChannel, channelProfile, mainDonor,
   scanChannel, pickBest, usableResult, catchmentSources, sourceShares, flowPathTo, SOURCE_CLASSES, sectionName,
   outflowVolume, fillTable, fillParam, fillSurface, validateDamParams, validateOutflow,
-  damWall, routePlan, sampleZ, DEFAULTS, OUTFLOW_DEFAULTS,
+  damWall, routePlan, sampleZ, DEFAULTS, OUTFLOW_DEFAULTS, zeroCandidates, withZeroLines, rasterLine,
 } from './core.js';
 
 const $ = (id) => document.getElementById(id);
@@ -43,6 +43,9 @@ const S = {
   scan: null, best: [], scanGen: 0, scanning: false,
   formErrors: [],
   series: false, plan: null, // 残した堰堤もまとめて 1 つの計画として計算するか
+  // 足した 0次谷 (地図の上の場所。どの堰堤の計算にも、その集水域に入る分だけ入る)。
+  // [{ kind: 'cand' (候補。id = 出口のセル) | 'draw' (引いた線), id, cells }]。zVer は変えるたびに 1 増やす
+  zLines: [], zVer: 0,
 };
 
 // ------------------------------------------------------------------ 3D 基本
@@ -105,7 +108,7 @@ async function loadDataset(name) {
   const [z, rec, acc] = await Promise.all([bin('z.f32', Float32Array), bin('rec.i32', Int32Array), bin('acc.f32', Float32Array)]);
   // 計算ではデータの無いセル (NaN) をそのまま扱う (範囲の端として印が付く)。表示用だけ埋めた写しを作る
   const zd = Float32Array.from(z, (v) => (v === v ? v : meta.zmin));
-  if (S.ctx) clearDams();
+  if (S.ctx) clearDams(); S.zLines = []; S.zVer++;
   S.meta = meta; S.ds = name; S.zd = zd;
   S.ctx = makeContext(meta, z, rec, acc);
   for (const t of Object.values(S.textures)) t.dispose();
@@ -383,18 +386,60 @@ function checkForm() {
   return !e.length;
 }
 
-// 集水域の解析は位置・渓流の基準・0次谷の面積が同じなら使い回す
-function getSources(d) {
+// 集水域の解析は位置・渓流の基準・0次谷の面積が同じなら使い回す (足した 0次谷は入れない、もとの出どころ)
+function getBase(d) {
   const op = { ...OUTFLOW_DEFAULTS, ...(d.outParams || {}) };
   const za = op.zeroArea, zm = op.zeroMode || 'head';
   // 出発点は堰堤のセルと堤軸のうち谷の中のセル (平らな谷底では平行な流れ筋も堤軸で受ける)
   const roots = d.result ? d.result.axisCells : [];
   const key = d.idx + ':' + S.ctx.chThreshold + ':' + za + ':' + zm + ':' + roots.length + ':' + (roots[0] ?? '') + ':' + (roots[roots.length - 1] ?? '');
-  if (d.srcKey !== key) { d.src = catchmentSources(S.ctx, d.idx, { zeroArea: za, zeroMode: zm, roots }); d.srcKey = key; }
+  if (d.baseKey !== key) { d.srcBase = catchmentSources(S.ctx, d.idx, { zeroArea: za, zeroMode: zm, roots }); d.baseKey = key; }
+  // 候補は堤軸 (高さ) にはほとんどよらないので、位置・渓流の基準・数え方が変わったときだけ作り直す
+  const zk = d.idx + ':' + S.ctx.chThreshold + ':' + za + ':' + zm;
+  if (d.zcKey !== zk) { d.zcKey = zk; d.zc = null; }
+  return d.srcBase;
+}
+
+/** 流出土砂量の計算に使う出どころ (もとの出どころに、足した 0次谷を入れたもの) */
+function getSources(d) {
+  getBase(d);
+  const lines = zeroLinesOf(d);
+  const fk = d.baseKey + '|' + S.zVer;
+  if (d.srcKey !== fk) { d.src = lines.length ? withZeroLines(S.ctx, d.srcBase, lines) : d.srcBase; d.srcKey = fk; }
   return d.src;
 }
 
+/** 0次谷の候補 (渓流の横から入る浅い谷)。集水域が同じなら使い回す */
+function getCands(d) {
+  const base = getBase(d);
+  if (!d.zc) d.zc = zeroCandidates(S.ctx, base);
+  return d.zc;
+}
+
+/** 足す 0次谷の線 (選んだ候補と、自分で引いた線)。集水域の外のセルは withZeroLines が数えない */
+function zeroLinesOf() {
+  return S.zLines.map((l) => ({ cells: l.cells, kind: l.kind }));
+}
+const candOn = (c) => S.zLines.some((l) => l.kind === 'cand' && l.id === c.id);
+
+/** 足す 0次谷を変えたら、すべての堰堤の流出土砂量から計算し直す (まとめて計算では上流・下流とも。堆砂の範囲は変わらない) */
+function zeroChanged() {
+  S.zVer++;
+  stopPlay();
+  for (const d of S.dams) if (d.result) d.out = outflowVolume(getSources(d), d.result.i0, d.outParams);
+  routeAll();
+  for (const x of S.dams) updateFill(x);
+  updateSources();
+  renderPanel();
+}
+function toggleCand(c) {
+  const k = S.zLines.findIndex((l) => l.kind === 'cand' && l.id === c.id);
+  if (k >= 0) S.zLines.splice(k, 1); else S.zLines.push({ kind: 'cand', id: c.id, cells: c.cells });
+  zeroChanged();
+}
+
 function clearDams() {
+  endDraw(false);
   stopPlay();
   for (const d of S.dams) disposeDam(d);
   S.dams = []; S.active = null; S.plan = null;
@@ -554,8 +599,8 @@ function updateFill(d) {
 
 // ------------------------------------------------------------------ 土砂の出どころ
 // 流出土砂量の計算に使う出どころ (地図の色と表の色見本)。other = 集水域のそのほか (うすく)
-const SRC_COLORS = { other: [255, 255, 255], bed: [214, 96, 26], zero: [142, 68, 173], head: [186, 140, 214] };
-const SRC_ALPHA = { other: 50, bed: 235, zero: 225, head: 200 };
+const SRC_COLORS = { other: [255, 255, 255], bed: [214, 96, 26], zero: [142, 68, 173], head: [186, 140, 214], added: [255, 196, 0], cand: [255, 226, 90] };
+const SRC_ALPHA = { other: 50, bed: 235, zero: 225, head: 200, added: 240, cand: 235 };
 let srcLines = null, srcLinesKey = '', srcLabels = [];
 
 /** 出どころを場所ごと・谷ごとに分けた結果 (位置・渓流の基準・幅と深さが同じなら使い回す。雨には関係しない) */
@@ -568,7 +613,7 @@ function getShares(d) {
 }
 
 /** 重ね表示の色を塗る。mode: 'calc' = 計算に使う出どころ / 'terrain' = 地形の色分け */
-function paintSources(src, mode, zeroOn) {
+function paintSources(src, mode, zeroOn, cands = null) {
   const { W, H } = S.ctx;
   const data = srcTex.image.data;
   data.fill(0);
@@ -594,11 +639,30 @@ function paintSources(src, mode, zeroOn) {
       widen(cells[k], SOURCE_CLASSES[c].color, alpha[c], (a) => a !== 0 && a !== alpha[1]);
     }
   } else {
-    const cat = (k) => { const t = src.kind[k]; return t === 1 ? 'bed' : !zeroOn || !t ? 'other' : t === 2 ? 'zero' : 'head'; };
+    // 足した 0次谷 (もとの出どころでは数えていなかったセル) は黄色
+    const base = src.base;
+    const cat = (k) => {
+      const t = src.kind[k];
+      if (t === 1) return 'bed';
+      if (!zeroOn || !t) return 'other';
+      if (t === 2 && base && base.kind[k] === 0) return 'added';
+      return t === 2 ? 'zero' : 'head';
+    };
     for (let k = 0; k < cells.length; k++) { const c = cat(k); put(px((cells[k] / W) | 0, cells[k] % W), SRC_COLORS[c], SRC_ALPHA[c]); }
     const isOther = (a) => a === SRC_ALPHA.other;
-    for (const want of ['bed', 'zero', 'head']) {
+    for (const want of ['bed', 'zero', 'head', 'added']) {
       for (let k = 0; k < cells.length; k++) if (cat(k) === want) widen(cells[k], SRC_COLORS[want], SRC_ALPHA[want], isOther);
+    }
+    // まだ足していない 0次谷の候補: 点線 (3 セルのうち 2 セルに色)
+    if (cands) {
+      for (const c of cands) {
+        if (c.on) continue;
+        for (let q = 0; q < c.cells.length; q++) {
+          const i = c.cells[q], p = px((i / W) | 0, i % W);
+          if (q % 3 === 2 || data[p + 3] !== SRC_ALPHA.other) continue;
+          put(p, SRC_COLORS.cand, SRC_ALPHA.cand);
+        }
+      }
     }
   }
   srcTex.needsUpdate = true;
@@ -639,7 +703,7 @@ function updateSources() {
   srcOverlay.visible = on;
   for (const p of patches) p.over.visible = on;
   if (!on) clearPath();
-  if (!d) { if (srcLines) srcLines.visible = false; srcLabels = []; return; }
+  if (!d) { if (srcLines) srcLines.visible = false; srcLabels = []; $('zcBox').hidden = true; return; }
   const src = getSources(d), sh = getShares(d), zeroOn = !!(sh && sh.zeroOn);
   // 線と谷ごとの割合は、再生で土石流が流れてくるときにも使う (チェックが無くても作っておく)
   const lk = d.srcKey + ':' + zeroOn;
@@ -647,9 +711,38 @@ function updateSources() {
   srcLabels = sh ? sh.branches : [];
   srcLines.visible = on && mode === 'calc';
   if (!on) return;
+  const showCands = mode === 'calc' && zeroOn;
   const key = d.srcKey + ':' + mode + ':' + zeroOn;
-  if (key !== srcKey) { srcKey = key; paintSources(src, mode, zeroOn); }
+  if (key !== srcKey) {
+    srcKey = key;
+    const cands = showCands ? getCands(d).map((c) => ({ cells: c.cells, on: candOn(c) })) : null;
+    paintSources(src, mode, zeroOn, cands);
+  }
+  renderZeroBox(d, showCands);
   $('srcTable').innerHTML = (mode === 'calc' ? sourceRows(d, src, sh) : terrainRows(src)).map(row).join('');
+}
+
+/** 0次谷を足す欄 */
+function renderZeroBox(d, show) {
+  $('zcBox').hidden = !show && !drawing;
+  if (!show) return;
+  const cands = getCands(d), src = getSources(d), o = d.out && !d.out.error ? d.out.o : OUTFLOW_DEFAULTS;
+  const nSel = cands.filter(candOn).length, nDraw = S.zLines.filter((l) => l.kind === 'draw').length;
+  const nOther = S.zLines.filter((l) => l.kind === 'cand').length - nSel;
+  const add = src.L12added || 0, outside = src.L12outside || 0;
+  let t = cands.length
+    ? `候補 ${cands.length} 本 (黄色の点線と番号)。番号をクリックすると、足す・外すが切りかわります。`
+    : 'この集水域には、地形から見つかる 0次谷の候補がありません。';
+  t += ` この堰堤に入る分は 候補 ${nSel} 本・引いた線 ${nDraw} 本で、合わせて ${fmt(add)} m`
+    + ` → ${fmtV(add * o.zeroWidth * o.zeroDepth)} (幅 ${fmt(o.zeroWidth, 1)} m × 深さ ${fmt(o.zeroDepth, 1)} m)。`;
+  if (outside > 0) t += ` 足した線のうち、この堰堤の集水域の外の ${fmt(outside)} m は入りません。`;
+  if (nOther > 0) t += ` (ほかの堰堤の地図で足した候補 ${nOther} 本は、この集水域に入る分だけ入ります。)`;
+  if (drawing) t = `線を引いています: 地図をクリックして点を打ち、「線を終える」(または Enter) で決めます。Esc でやめます。(${drawing.pts.length} 点)`;
+  $('zcInfo').textContent = t;
+  $('zcAll').disabled = !cands.length || nSel === cands.length || !!drawing;
+  $('zcNone').disabled = !S.zLines.length || !!drawing;
+  $('zcUndo').disabled = !nDraw || !!drawing;
+  $('zcDraw').textContent = drawing ? '線を終える' : '線を引く';
 }
 
 /** 表: 計算に使う出どころ (どこから・どれだけ) */
@@ -664,6 +757,7 @@ function sourceRows(d, src, sh) {
     [chip('zero') + '谷のいちばん奥が崩れる (0次谷)',
       oo.slideMode === 'zero' ? `${fmt(o.L12)} m × 幅 ${fmt(oo.zeroWidth, 1)} m × 深さ ${fmt(oo.zeroDepth, 1)} m<br>= ${fmtV(o.Vslide)}`
         : oo.slideMode === 'survey' ? `調査値 ${fmtV(o.Vslide)}<br>(場所が分からないので地図には出しません)` : '入れない'],
+    ...(oo.slideMode === 'zero' && src.L12added > 0 ? [[chip('added') + '　うち 足した 0次谷 (候補・引いた線)', `${fmt(src.L12added)} m`]] : []),
     [`大雨 ${fmt(oo.rain24)} mm で水が運べる土砂`, fmtV(o.Vcarry)],
     ['<b>→ 堰堤の地点に来る量 (小さいほう)</b>', `<b>${fmtV(o.V)}</b>`],
   ];
@@ -1105,7 +1199,7 @@ function renderPanel() {
         ['　　L<sub>dy11</sub> (堰堤〜1次谷の最上流端、支流を含む)', `${fmt(o.L11)} m (最上流端 ${fmt(src.heads)} 箇所)`],
         ['　　B<sub>d</sub>', bdRow],
         ['　0次谷 V<sub>dy12</sub>', oo.slideMode === 'zero' ? `${fmt(oo.zeroWidth, 1)}×${fmt(oo.zeroDepth, 1)}×${fmt(o.L12)} m = ${fmtV(o.Vslide)}` : oo.slideMode === 'survey' ? '調査値 ' + fmtV(o.Vslide) : '入れない'],
-        ['　　L<sub>dy12</sub> の内訳', `0次谷の谷筋 ${fmt(src.L12valley)} m + 最上端〜分水嶺 ${fmt(src.L12head)} m (${fmt(src.zeroHeads)} 本)`],
+        ['　　L<sub>dy12</sub> の内訳', `0次谷の谷筋 ${fmt(src.L12valley - (src.L12added || 0))} m + 最上端〜分水嶺 ${fmt(src.L12head)} m (${fmt(src.zeroHeads)} 本)` + (src.L12added > 0 ? ` + 足した 0次谷 ${fmt(src.L12added)} m` : '')],
         ['運搬可能土砂量 V<sub>dy2</sub>', fmtV(o.Vcarry)],
         ['　流域面積 A', fmt(o.A, 3) + ' km²'],
         ['　土石流濃度 C<sub>d</sub>', fmt(o.Cd, 3)],
@@ -1201,7 +1295,7 @@ function exportCSV() {
   const rows = [['id', 'kept', 'type', 'look', 'removal', 'perm_height_m', 'notch_width_m', 'notch_depth_m', 'east_m', 'north_m', 'bed_z', 'H', 'ratio', 'normal_ratio', 'i0', 'idep', 'inorm', 'section',
     'Vtrap_m3', 'capture_m3', 'deposit_m3', 'Vnormal_m3', 'Vdam_m3', 'efficiency', 'length_m', 'area_m2', 'crest_len_m', 'dam_len_m', 'catchment_km2', 'channel_thr_km2',
     'truncated', 'open', 'edge', 'not_closed',
-    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'Bd_m', 'bd_mode', 'plan', 'Vinflow_m3', 'Vupstream_captured_m3', 'Vcaptured_m3', 'Vpass_m3']];
+    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'L12_added_m', 'Bd_m', 'bd_mode', 'plan', 'Vinflow_m3', 'Vupstream_captured_m3', 'Vcaptured_m3', 'Vpass_m3']];
   for (const d of S.dams) {
     if (!d.result) continue;
     const r = d.result, o = d.out, [x, y] = toXY(d.idx), ok = !o.error, f = d.flow || {};
@@ -1211,7 +1305,7 @@ function exportCSV() {
       r.Vtrap.toFixed(0), r.capture.toFixed(0), r.deposit.toFixed(0), r.Vnormal.toFixed(0), r.Vdam.toFixed(0), r.efficiency.toFixed(2),
       r.length.toFixed(0), r.Atrap.toFixed(0), r.crestLength.toFixed(1), r.damLength.toFixed(1), (r.catchment / 1e6).toFixed(4), (S.ctx.chThreshold / 1e6).toFixed(4),
       r.truncated ? 1 : 0, r.open ? 1 : 0, r.edge ? 1 : 0, r.notClosed ? 1 : 0,
-      ok ? o.V.toFixed(0) : '', ok ? o.Vmovable.toFixed(0) : '', ok ? o.Vcarry.toFixed(0) : '', ok ? o.L11.toFixed(0) : '', ok ? o.L12.toFixed(0) : '',
+      ok ? o.V.toFixed(0) : '', ok ? o.Vmovable.toFixed(0) : '', ok ? o.Vcarry.toFixed(0) : '', ok ? o.L11.toFixed(0) : '', ok ? o.L12.toFixed(0) : '', ok ? (getSources(d).L12added || 0).toFixed(0) : '',
       ok ? o.Bd.toFixed(2) : '', d.outParams.bdMode, S.series ? 1 : 0,
       ok ? f.inflow.toFixed(0) : '', ok ? f.upCaptured.toFixed(0) : '', ok ? f.captured.toFixed(0) : '', ok ? f.passed.toFixed(0) : '']);
   }
@@ -1327,6 +1421,14 @@ function updateLabels() {
     const upNote = S.series && S.active && S.active.flow && S.active.flow.upCaptured > 0 ? ' (上流の堰堤より上も含む)' : '';
     for (const b of srcLabels) items.push({ i: b.label, h: 3, text: `${b.name} ${fmt(100 * b.share)}%${upNote}`, cls: 'src' });
   }
+  // 0次谷の候補の番号 (クリックで足す・外す)
+  if (S.active && srcOverlay.visible && $('srcMode').value === 'calc' && !$('zcBox').hidden && S.active.zc) {
+    const d = S.active;
+    d.zc.forEach((c, k) => {
+      const on = candOn(c);
+      items.push({ i: c.top, h: 2, text: `${on ? '✓' : '＋'}${k + 1}`, cls: 'zc' + (on ? ' on' : ''), zc: c, title: `0次谷の候補 ${k + 1} (${fmt(c.len)} m)。クリックで${on ? '外す' : '足す'}` });
+    });
+  }
   while (labelBox.children.length < items.length) {
     const el = document.createElement('div'); el.className = 'pin'; labelBox.appendChild(el);
   }
@@ -1338,10 +1440,11 @@ function updateLabels() {
     if (p.z > 1) { el.style.display = 'none'; return; }
     el.style.display = '';
     el.style.left = ((p.x + 1) / 2 * w) + 'px'; el.style.top = ((1 - p.y) / 2 * h) + 'px';
-    el.textContent = it.text; el.className = 'pin ' + it.cls;
+    el.textContent = it.text; el.className = 'pin ' + it.cls; el.title = it.title || '';
     el.onclick = () => {
       if (it.dam) selectDam(it.dam);
       else if (it.best) placeDam(it.best.dam);
+      else if (it.zc && S.active && !drawing) toggleCand(it.zc);
     };
   });
 }
@@ -1368,11 +1471,46 @@ function pick(e) {
   if (c < 0 || r < 0 || c >= W || r >= H) return -1;
   return r * W + c;
 }
+// 0次谷の線を自分で引く (地図をクリックして点を打つ)
+let drawing = null, drawLine = null;
+function drawPreview() {
+  if (drawLine) { world.remove(drawLine); drawLine.geometry.dispose(); drawLine.material.dispose(); drawLine = null; }
+  if (!drawing || !drawing.pts.length) return;
+  const pos = [];
+  for (const i of rasterLine(S.ctx, drawing.pts)) { const v = cellXYZ(i, 1.8); pos.push(v.x, v.y, v.z); }
+  if (pos.length === 3) pos.push(pos[0], pos[1] + 0.01, pos[2]);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  drawLine = new THREE.Line(g, new THREE.LineBasicMaterial({ color: 0xffc400, depthTest: false }));
+  drawLine.renderOrder = 7;
+  world.add(drawLine);
+}
+function startDraw() {
+  const d = S.active; if (!d || !d.result) return;
+  if (!$('srcOn').checked) { $('srcOn').checked = true; }
+  $('srcMode').value = 'calc';
+  drawing = { pts: [] };
+  updateSources();
+  $('status').textContent = '0次谷の線: 地図をクリックして点を打ち、「線を終える」(または Enter) で決めます。';
+}
+function endDraw(save) {
+  if (!drawing) return;
+  const pts = drawing.pts;
+  drawing = null; drawPreview();
+  if (save && pts.length >= 2) { S.zLines.push({ kind: 'draw', id: S.zVer, cells: rasterLine(S.ctx, pts) }); zeroChanged(); }
+  else if (S.active) updateSources();
+  else $('zcBox').hidden = true;
+}
+
 let down = null;
 canvas.addEventListener('pointerdown', (e) => { down = [e.clientX, e.clientY]; });
 canvas.addEventListener('pointerup', (e) => {
   if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4 || e.button !== 0) return;
   const i = pick(e); if (i < 0) return;
+  if (drawing) {
+    if (!S.active || !S.active.result) { endDraw(false); return; }
+    drawing.pts.push(i); drawPreview(); renderZeroBox(S.active, true); return;
+  }
   const j = snapToChannel(S.ctx, i, 25);
   if (j < 0) { $('status').textContent = '近くに渓流がありません。青い線の近くをクリックしてください。'; return; }
   placeDam(j);
@@ -1471,6 +1609,7 @@ $('bDown').onclick = () => { moveActive(-10); if (S.scan) drawChart(); };
 $('bScan').onclick = runScan;
 $('bAdd').onclick = () => { if (S.active) { S.active.kept = true; renderPanel(); } };
 $('bDel').onclick = () => {
+  endDraw(false);
   const d = S.active; if (!d) return;
   stopPlay();
   disposeDam(d); S.dams = S.dams.filter((x) => x !== d);
@@ -1482,11 +1621,24 @@ $('bDel').onclick = () => {
   if (next) selectDam(next); else { S.plan = null; renderPanel(); updateSources(); }
 };
 $('bCsv').onclick = exportCSV;
-$('srcOn').addEventListener('change', updateSources);
+$('srcOn').addEventListener('change', () => { if (!$('srcOn').checked) endDraw(false); updateSources(); });
 $('srcMode').addEventListener('change', updateSources);
+$('zcAll').addEventListener('click', () => {
+  const d = S.active; if (!d) return;
+  for (const c of getCands(d)) if (!candOn(c)) S.zLines.push({ kind: 'cand', id: c.id, cells: c.cells });
+  zeroChanged();
+});
+$('zcNone').addEventListener('click', () => { S.zLines = []; zeroChanged(); });
+$('zcUndo').addEventListener('click', () => {
+  for (let k = S.zLines.length - 1; k >= 0; k--) if (S.zLines[k].kind === 'draw') { S.zLines.splice(k, 1); zeroChanged(); return; }
+});
+// ボタンで終えたあとに Enter を押しても、ボタンがもう一度押されないように (フォーカスを外す)
+$('zcDraw').addEventListener('click', (e) => { e.currentTarget.blur(); if (drawing) endDraw(true); else startDraw(); });
 $('bChartClose').onclick = () => invalidateScan();
 window.addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+  if (drawing && e.key === 'Enter') endDraw(true);
+  if (drawing && e.key === 'Escape') endDraw(false);
   if (e.key === 'ArrowUp' && e.shiftKey) moveActive(+10);
   if (e.key === 'ArrowDown' && e.shiftKey) moveActive(-10);
 });
