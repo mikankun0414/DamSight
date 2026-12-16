@@ -554,6 +554,34 @@ function levelOf(ctx, P, kind, anchor, keepCells, fill = null) {
   };
 }
 
+/** 堤軸の区間を、堰堤の河床からこれ以上低い所で切る (m) */
+const AXIS_DIP = 1;
+
+/** 堤軸のセル (axisLine の並び + 最後に堰堤のセル) から、堰堤から左右へ続く谷の中の区間を返す */
+function axisRun(ctx, dam, wallCells, crest) {
+  const { z, valid } = ctx;
+  const line = wallCells.slice(0, -1); // 最後は堰堤のセル
+  const ok = (w) => valid[w] && z[w] < crest;
+  let k0 = line.indexOf(dam);
+  if (k0 < 0) {
+    // 堰堤のセルが線の上に無いときは、いちばん近いセルから
+    const W = ctx.W, c0 = dam % W, r0 = (dam / W) | 0;
+    let bd = Infinity;
+    line.forEach((w, k) => { const d = (w % W - c0) ** 2 + (((w / W) | 0) - r0) ** 2; if (d < bd) { bd = d; k0 = k; } });
+  }
+  const out = [];
+  if (k0 < 0) return line.filter(ok);
+  const floor = z[dam] - AXIS_DIP;
+  for (const step of [-1, 1]) {
+    for (let k = step < 0 ? k0 : k0 + 1; k >= 0 && k < line.length; k += step) {
+      const w = line[k];
+      if (!valid[w] || !(z[w] >= floor)) break; // となりの低い谷へ下りた (またはデータなし)
+      if (ok(w)) out.push(w);
+    }
+  }
+  return out;
+}
+
 /** 堰堤ごとの共通の下ごしらえ (堤軸・壁・上流の渓流・ほかの堰堤の堤体) */
 function prepare(ctx, dam, p) {
   const zb = ctx.z[dam];
@@ -587,8 +615,12 @@ function prepare(ctx, dam, p) {
   const lmax = Math.min(5000, 3 * p.height / Math.max(i0 - ip, 0.003) + 50);
   const chGen = nextGen(ctx);
   // 堤軸のうち谷の中 (天端より低い) のセル
-  const axisCells = ax.wallCells.filter((w) => ctx.valid[w] && ctx.z[w] < crest);
-  const list = upstreamChannels(ctx, dam, chGen, lmax, crest, ip, axisCells, barGen);
+  const inValley = ax.wallCells.filter((w) => ctx.valid[w] && ctx.z[w] < crest);
+  const list = upstreamChannels(ctx, dam, chGen, lmax, crest, ip, inValley, barGen);
+  // 流出土砂量の集水域の出発点にする堤軸のセル: 堰堤から左右へ続く区間のうち、堰堤の河床より
+  // AXIS_DIP m 以上低い所 (尾根を越えたとなりの低い谷) の手前まで。長い堤軸がとなりの谷を横切っても、
+  // その谷の流れは数えない
+  const axisCells = axisRun(ctx, dam, ax.wallCells, crest);
   const near = (Math.max(ax.ends[0], ax.ends[1]) + 10) / ctx.cell;
   const catchGen = nextGen(ctx);
   return {
@@ -633,7 +665,7 @@ export function evalDam(ctx, dam, opt = {}) {
     open: ax.open, edge: ax.edge, notClosed: ax.notClosed, wingOpen: ax.wingOpen,
     efficiency: ax.Vdam > 0 ? Vtrap / ax.Vdam : 0,
     axis: ax.axis,
-    axisCells: P.axisCells, // 堤軸のうち谷の中のセル (流出土砂量の集水域の出発点に使う)
+    axisCells: P.axisCells, // 堤軸のうち、堰堤から続く谷の中のセル (流出土砂量の集水域の出発点に使う)
     barrier: ax.barrier,    // ほかの堰堤の堆砂を止める線
     catchment: ctx.acc[dam] * area,
     cells: full.cells, depths: full.depths,
@@ -889,6 +921,79 @@ function bedWidthCached(ctx, i) {
 }
 
 /**
+ * 同じ谷底を並んで流れる渓流のセルに印を付ける (catchmentSources の cells の並びで 1 = 数えない)。
+ * 渓流のセル i が、ほかの出発点 (堤軸を別の所で横切る流れ) へ流れる渓流のセル j と
+ *  - 横に radius m 以内、高さの差が 1 m 以内で、
+ *  - 間 (まっすぐ結んだ線の上) の地面が、どちらよりも 1 m を超えて高くも低くもない (尾根や別の谷が無い)
+ * とき、集水面積の小さいほう (同じなら番号の大きいほう) を「同じ谷底の重なり」として数えない。
+ * 出発点が 1 つだけ (堤軸を横切る流れが 1 本) なら何もしない。
+ */
+function sameFloorDuplicates(ctx, cells, nRoot, rootMark, rootGen, radius) {
+  const { W, H, cell, isCh, z, acc, rec } = ctx;
+  const n = cells.length, dup = new Uint8Array(n);
+  if (nRoot < 2 || !(radius > 0)) return dup;
+  // 出発点ごとの番号。流れを下った先にほかの出発点があれば (同じ流れの線の上)、いちばん下流の出発点にまとめる
+  const pos = ctx.srcPos, rootOf = new Int32Array(n);
+  // 下った道のセル → その先のいちばん下流の出発点 (-1 = もう出発点が無い) を覚えて、同じ道を何度もたどらない
+  const seen = new Map();
+  for (let k = 0; k < nRoot; k++) {
+    const path = [];
+    let tail = -1;
+    for (let c = rec[cells[k]], g = 0; c >= 0 && g < 50000; c = rec[c], g++) {
+      const m = seen.get(c);
+      if (m !== undefined) { tail = m; break; }
+      path.push(c);
+    }
+    for (let q = path.length - 1; q >= 0; q--) {
+      if (rootMark[path[q]] === rootGen && tail < 0) tail = path[q];
+      seen.set(path[q], tail);
+    }
+    rootOf[k] = tail >= 0 ? tail : cells[k];
+  }
+  for (let k = nRoot; k < n; k++) rootOf[k] = rootOf[pos[rec[cells[k]]]];
+  let multi = false;
+  for (let k = 1; k < n && !multi; k++) if (isCh[cells[k]] && rootOf[k] !== rootOf[0]) multi = true;
+  if (!multi) return dup;
+  const R = Math.max(1, Math.round(radius / cell)), R2 = R * R;
+  const inSet = (c) => pos[c] < n && cells[pos[c]] === c;
+  const flat = (a, b) => {
+    const ca = a % W, ra = (a / W) | 0, cb = b % W, rb = (b / W) | 0;
+    const lo = Math.min(z[a], z[b]) - 1, hi = Math.max(z[a], z[b]) + 1;
+    const m = Math.max(Math.abs(cb - ca), Math.abs(rb - ra));
+    for (let s = 1; s < m; s++) {
+      const q = Math.round(ra + (rb - ra) * s / m) * W + Math.round(ca + (cb - ca) * s / m);
+      if (!(z[q] >= lo && z[q] <= hi)) return false;
+    }
+    return true;
+  };
+  // 重なりの組には、堰堤の出発点 (g0) 以外へ流れる渓流のセルが必ず入る。そのセルのまわりだけを見て、
+  // 組のうち集水面積の小さいほうに印を付ける (堰堤へ流れる多くのセルは見なくてよい)
+  const g0 = rootOf[0];
+  for (let k = 0; k < n; k++) {
+    const i = cells[k];
+    if (!isCh[i] || rootOf[k] === g0) continue;
+    const c = i % W, r = (i / W) | 0;
+    for (let dr = -R; dr <= R; dr++) {
+      const rr = r + dr; if (rr < 0 || rr >= H) continue;
+      for (let dc = -R; dc <= R; dc++) {
+        if (dr * dr + dc * dc > R2) continue;
+        const cc = c + dc; if (cc < 0 || cc >= W) continue;
+        const j = rr * W + cc;
+        if (!isCh[j] || !inSet(j)) continue;
+        const kj = pos[j];
+        if (rootOf[kj] === rootOf[k]) continue;
+        const jBig = acc[j] > acc[i] || (acc[j] === acc[i] && j < i);
+        // i が大きいときは、j が堰堤へ流れるセルのときだけここで印を付ける (ほかは j の側で見る)
+        if (!jBig && rootOf[kj] !== g0) continue;
+        if ((jBig ? dup[k] : dup[kj]) || !(Math.abs(z[i] - z[j]) <= 1) || !flat(i, j)) continue;
+        if (jBig) dup[k] = 1; else dup[kj] = 1;
+      }
+    }
+  }
+  return dup;
+}
+
+/**
  * 地点 dam の集水域 (上流で水が流れ込む範囲全部) を求め、
  *  - 各セルを「土砂の出どころ」の種類に分ける
  *  - L_dy11: 計算地点〜1次谷等の最上流端の渓流長 (支流を含む、堰堤より上流だけ) (p.14 式(2))
@@ -900,7 +1005,9 @@ function bedWidthCached(ctx, i) {
  *      'branch' = 最上流端に流れ込む谷筋 (支渓。集水面積 zeroArea 以上) の長さ + 各谷筋の最上端から分水嶺まで。
  *                 谷筋が入らない最上流端は 'head' と同じ。谷筋が入る最上流端は、最上流端からの最長の道筋の
  *                 代わりに谷筋で数えるので、'head' より短くなることもある ('all' 以下にはなる)。比べる用 (画面では使わない)
- *  堤軸のセル (opt.roots) も出発点にする。上流から順に計算するので、堤軸のセルどうしが流れ込んでいても答えは同じ
+ *  堤軸のセル (opt.roots) も出発点にする。上流から順に計算するので、堤軸のセルどうしが流れ込んでいても答えは同じ。
+ *  広い平らな谷底では、堤軸を別々の所で横切る流れ筋が同じ谷底を並んで流れる (D8 の流れ筋)。
+ *  同じ谷底の区間 (sameFloorDuplicates) は、水のいちばん多い 1 本だけを渓床・渓流の上のはしに数える
  *  - Bd の LP 推定 (区間の長さで重み付け)
  */
 export function catchmentSources(ctx, dam, opt = {}) {
@@ -951,6 +1058,7 @@ export function catchmentSources(ctx, dam, opt = {}) {
     const i = cells[k], r = rec[i];
     dist[i] = dist[r] + stepLen(ctx, i, r);
   }
+  const dup = sameFloorDuplicates(ctx, cells, nRoot, rootMark, rootGen, opt.floorRadius ?? 30);
   for (let k = 0; k < cells.length; k++) {
     const i = cells[k], t = cellSlope(ctx, i), As = acc[i] * cell;
     if (edge[i]) truncated = true;
@@ -961,7 +1069,7 @@ export function catchmentSources(ctx, dam, opt = {}) {
       const bt = r >= 0 ? Math.max(0, (z[i] - z[r]) / stepLen(ctx, i, r)) : t;
       const sm = 0.5 * (bt + Math.min(t, bt * 2 + 0.05));
       c = sm >= deg15 ? 1 : 2;
-      if (r >= 0 && rootMark[i] !== rootGen) {
+      if (r >= 0 && rootMark[i] !== rootGen && !dup[k]) {
         const L = stepLen(ctx, i, r);
         chLen[c === 1 ? 'bedSteep' : 'bedGentle'] += L;
         kind[k] = 1; seg[k] = L;
@@ -1040,12 +1148,12 @@ export function catchmentSources(ctx, dam, opt = {}) {
       kind[k] = 2; seg[k] = L;
       if (!hasZeroDonor) { L12head += m; zeroHeads++; traceHead(i); }
     }
-    if (isCh[i] && !hasChDonor) {
+    if (isCh[i] && !hasChDonor && !dup[k]) {
       heads++;
       // 渓流の最上端から直接分水嶺へ ('head' は谷筋の有無にかかわらず、いちばん遠い分水嶺まで 1 本)
       if (zeroMode === 'head' || !hasZeroDonor) { L12head += m; zeroHeads++; traceHead(i); }
     }
-    if (isCh[i] && rootMark[i] !== rootGen) {
+    if (isCh[i] && rootMark[i] !== rootGen && !dup[k]) {
       const L = stepLen(ctx, i, rec[i]);
       const b = bedWidthCached(ctx, i);
       if (b > 0) { bdOkSum += b * L; bdOkLen += L; bdList.push(b); } else bdBadLen += L;
@@ -1056,7 +1164,7 @@ export function catchmentSources(ctx, dam, opt = {}) {
   return {
     dam, cells: Int32Array.from(cells), nRoot, cls, kind, seg, area: Array.from(area), chLen,
     total: cells.length * a1, relief: zmax - z[dam], farthest: far, truncated,
-    L11: chLen.bedSteep + chLen.bedGentle,
+    L11: chLen.bedSteep + chLen.bedGentle, dupCells: dup.reduce((a, b) => a + b, 0),
     L12: L12valley + L12head, L12valley, L12head, heads, zeroHeads, zeroArea, zeroMode,
     chThreshold: ctx.chThreshold,
     bdMean: bdOkLen > 0 ? bdOkSum / bdOkLen : 0, bdOkLen, bdBadLen, bdOkSum,

@@ -1348,6 +1348,15 @@ function updateLabels() {
 
 // ------------------------------------------------------------------ 操作
 const ray = new THREE.Raycaster();
+// 回転・拡大の中心を、いま見ている地面の点 (画面の中央) にする (Google マップ・Google Earth と同じ)。
+// 中心は視線の上で動かすだけなので、見た目は変わらない。移動したあとも、地面の上で回る
+const center0 = new THREE.Vector2(0, 0);
+controls.addEventListener('start', () => {
+  if (!terrain) return;
+  ray.setFromCamera(center0, camera);
+  const hit = ray.intersectObject(terrain)[0];
+  if (hit) controls.target.copy(hit.point);
+});
 function pick(e) {
   const rect = canvas.getBoundingClientRect();
   const m = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
@@ -1507,5 +1516,6 @@ document.addEventListener('click', (e) => {
 }, true);
 window.DamSight = {
   S, placeDam, selectDam, runScan, setLayer, refresh, camera, controls,
-  dbg: { patches: () => patches, holeRects, terrain: () => terrain, PT, parts, srcLabels: () => srcLabels, srcLines: () => srcLines, getShares },
+  dbg: { centerGround: () => { ray.setFromCamera(center0, camera); const h = terrain && ray.intersectObject(terrain)[0]; return h ? [h.point.x, h.point.y, h.point.z].map(Math.round) : null; },
+    patches: () => patches, holeRects, terrain: () => terrain, PT, parts, srcLabels: () => srcLabels, srcLines: () => srcLines, getShares },
 }; // 確認・自動テスト用

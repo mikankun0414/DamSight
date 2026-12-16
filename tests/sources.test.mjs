@@ -195,3 +195,45 @@ test('堰堤から流れを下った先にある堤軸のセルは出発点に�
   assert.ok(rel(s.L11, src.L11) < 1e-9, `L11 ${s.L11} vs ${src.L11}`);
   assert.ok(rel(s.L12, src.L12) < 1e-6);
 });
+
+test('長い堤軸がとなりの低い谷を横切っても、その谷の流れは数えない (堤軸は堰堤から続く谷の中だけ)', () => {
+  // 谷 A (列 30) の右に、天端より低い尾根 (列 55、谷 A の河床 + 5 m) をはさんで、20 m 低い谷 B (列 80)。
+  // 堰堤 (谷 A、高さ 10 m) の堤軸は尾根を越えて谷 B を横切り、その先で閉じる
+  const Wd = 121, Hd = 400, C = 2, Sl = 0.1;
+  const v = terrain(Wd, Hd, C, (r, c) => {
+    const bed = 600 - Sl * r * C;
+    if (c < 30) return bed + 0.5 * (30 - c) * C;
+    if (c <= 55) return bed + 0.1 * (c - 30) * C;
+    return bed - 20 + 0.5 * Math.abs(c - 80) * C;
+  }, 2000);
+  const damV = 300 * Wd + 30;
+  const rv = evalDam(v, damV, { height: 10 });
+  const cols = rv.axisCells.map((i) => i % Wd);
+  assert.ok(Math.max(...cols) < 70, `堤軸の出発点が谷 B まで続いている (列 ${Math.max(...cols)})`);
+  const only = catchmentSources(v, damV, { roots: [] });
+  const s = catchmentSources(v, damV, { roots: rv.axisCells });
+  // 谷 B の河床 (列 80) は集水域に入らない
+  assert.ok(!Array.from(s.cells).some((i) => Math.abs((i % Wd) - 80) <= 2), '谷 B が集水域に入った');
+  assert.ok(s.L11 <= only.L11 * 1.05 + 10, `L11 ${s.L11} vs 堰堤だけ ${only.L11}`);
+});
+
+test('同じ平らな谷底を並んで流れる流れ筋は 1 本だけ数える', () => {
+  // 幅 20 m の平らな谷底に、堤軸を別々の所で横切る 2 本の溝 (列 28 と 34、深さ 0.2 m) が並ぶ。下流 (堤軸の先) で合流する
+  const Wd = 61, Hd = 400, C = 2, Sl = 0.1;
+  const v = terrain(Wd, Hd, C, (r, c) => {
+    const bed = 600 - Sl * r * C;
+    const d = Math.abs(c - 31);
+    if (d > 5) return bed + 0.5 * (d - 5) * C;
+    if (r < 320 && (c === 28 || c === 34)) return bed - 0.2;
+    if (r >= 320 && c === 31) return bed - 0.2;
+    return bed;
+  }, 2000);
+  const damV = 300 * Wd + 34;
+  const rv = evalDam(v, damV, { height: 10 });
+  const off = catchmentSources(v, damV, { roots: rv.axisCells, floorRadius: 0 });
+  const on = catchmentSources(v, damV, { roots: rv.axisCells });
+  assert.ok(on.dupCells > 50, `重なりの印 ${on.dupCells}`);
+  assert.ok(on.L11 < off.L11 * 0.7, `L11 ${on.L11} (重なりを数えると ${off.L11})`);
+  assert.ok(on.heads <= off.heads);
+  assert.equal(on.total, off.total); // 集水面積は変えない
+});
