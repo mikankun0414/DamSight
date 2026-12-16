@@ -65,7 +65,7 @@ test('探索が全地点を評価し、上位を返す', async () => {
   assert.ok(best.length >= 1);
 });
 
-import { debrisConcentration, outflowCorrection, fillTable, fillParam, OUTFLOW_DEFAULTS } from '../web/js/core.js';
+import { debrisConcentration, outflowCorrection, fillTable, fillParam, fillSurface, OUTFLOW_DEFAULTS } from '../web/js/core.js';
 
 test('土石流濃度と流出補正率が式どおり', () => {
   const o = OUTFLOW_DEFAULTS;
@@ -78,15 +78,26 @@ test('土石流濃度と流出補正率が式どおり', () => {
   assert.equal(outflowCorrection(1000), 0.1);
 });
 
-test('たまる様子: 上流から流れてきて、先端が堰堤へ進む (V字谷の理論どおり)', () => {
-  // 先端 l_f = L(1 − t) より上流は計画堆砂面まで、先端の前は勾配 sf の斜面 (sf = max(0.6, 2 S))。V字谷では
-  //   V(t) = (H t)^3 / (3K) × (1/(S − ip) + 1/(sf − S)) = 満杯 × t^3 × (1 + (S − ip)/(sf − S))
-  const t = fillTable(ctx, dam, { height: 10, ratio: 0.5, damType: 'open' });
+test('たまる様子: はじめは谷底を薄い層でおおい、そのあと堰堤の前から下から上がる', () => {
+  const p = { height: 10, ratio: 0.5, damType: 'open' };
+  const t = fillTable(ctx, dam, p);
   assert.equal(t.mode, 'onBed');
   const Vfull = t.vs[t.vs.length - 1];
-  const ip = S * 0.5, sf = Math.max(0.6, 2 * S);
-  const x = fillParam(t, Vfull * 0.5 ** 3 * (1 + (S - ip) / (sf - S)));
-  assert.ok(Math.abs(x - 0.5) < 0.03, `t=${x}`);
+  assert.ok(Math.abs(Vfull - evalDam(ctx, dam, p).Vfull) < 1e-6 * Vfull, '表のおわり = 計画堆砂面まで');
+  for (let k = 1; k < t.vs.length; k++) assert.ok(t.vs[k] >= t.vs[k - 1] - 1e-6, '単調に増える');
+  // 薄い層の間 (t ≤ 0.25) は、全体のごく一部
+  const coat = fillSurface(ctx, dam, p, 'onBed', 0.25);
+  assert.ok(coat.V < 0.15 * Vfull, `薄い層 ${coat.V} / ${Vfull}`);
+  assert.ok(coat.maxD <= 0.5 + 1e-9, `薄い層の厚さ ${coat.maxD}`);
+  // そのあと、堰堤の位置の面が下から上がる
+  let prev = 0;
+  for (const x of [0.4, 0.6, 0.8, 1]) {
+    const f = fillSurface(ctx, dam, p, 'onBed', x);
+    const a = f.anchor - ctx.z[dam];
+    assert.ok(a >= prev - 1e-9, `t=${x}: 堰堤の位置の面が下がった`);
+    prev = a;
+  }
+  assert.ok(Math.abs(prev - 10) < 1e-6, `最後は天端 (${prev})`);
 });
 
 import { bedWidthAt, outflowVolume, makeContext as mk } from '../web/js/core.js';

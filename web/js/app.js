@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 import {
   makeContext, setChannelThreshold, evalDam, snapToChannel, channelProfile, mainDonor,
-  scanChannel, pickBest, usableResult, catchmentSources, flowPathTo, SOURCE_CLASSES, sectionName,
+  scanChannel, pickBest, usableResult, catchmentSources, sourceShares, flowPathTo, SOURCE_CLASSES, sectionName,
   outflowVolume, fillTable, fillParam, fillSurface, validateDamParams, validateOutflow,
   damWall, routePlan, sampleZ, DEFAULTS, OUTFLOW_DEFAULTS,
 } from './core.js';
@@ -22,6 +22,7 @@ const TYPE_OPTS = {
 const typeKey = (p) => (p.damType === 'open' ? (p.look === 'slit' ? 'slit' : 'open') : p.damType);
 const typeName = (p) => TYPE_OPTS[typeKey(p)].name;
 const P1 = 0.35; // たまる様子のスライダーのうち「ふだんの土砂」に使う割合 (不透過型・部分透過型で除石なし)
+const LEAD = 0.18; // 各段階のはじめのうち、土砂が出どころから流れてくる途中 (まだたまらない) の割合
 
 const LAYERS = {
   ortho: { label: '航空写真', file: 'ortho.jpg' },
@@ -54,6 +55,14 @@ const camera = new THREE.PerspectiveCamera(45, 1, 5, 50000);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
 controls.maxPolarAngle = Math.PI * 0.49;
+// 操作は Google マップ・Google Earth と同じ: 左ドラッグで移動 (地面をつかんで動かす)、
+// 右ドラッグ (または Ctrl / Shift + 左ドラッグ、中ボタン) で回転・傾き、ホイールでマウスの位置へ拡大縮小。
+// スマホ・タブレット: 1 本指で移動、2 本指でつまんで拡大縮小・回転
+controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.ROTATE };
+controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_ROTATE };
+controls.screenSpacePanning = false; // 移動は地面に沿って (上下に動かない)
+controls.zoomToCursor = true;
+controls.zoomSpeed = 1.5;
 scene.add(new THREE.HemisphereLight(0xffffff, 0x667788, 1.6));
 const sun = new THREE.DirectionalLight(0xffffff, 1.4);
 sun.position.set(-1, 2, -1);
@@ -355,7 +364,7 @@ function params() {
 function outParams() {
   return {
     rain24: +$('oRain').value, bdMode: $('oBdMode').value, bedWidth: +$('oBd').value, bedDepth: +$('oDe').value,
-    slideMode: $('oSlMode').value, zeroWidth: +$('oZb').value, zeroDepth: +$('oZd').value, zeroArea: +$('oZa').value,
+    slideMode: $('oSlMode').value, zeroWidth: +$('oZb').value, zeroDepth: +$('oZd').value,
     slideSurvey: +$('oSv').value, baseMin: $('oMin').checked,
     voids: +$('oKv').value, phi: +$('oPhi').value, sigma: +$('oSig').value, rho: +$('oRho').value, cStar: +$('oCs').value,
   };
@@ -364,7 +373,6 @@ function outParams() {
 /** 入力欄の値を確かめる。おかしければ一覧を出し、計算・探索・CSV を止める */
 function checkForm() {
   const e = [...validateDamParams({ ...DEFAULTS, ...params() }), ...validateOutflow({ ...OUTFLOW_DEFAULTS, ...outParams() })];
-  if (!(+$('oZa').value > 0)) e.push('0次谷とみなす集水面積は正の値');
   if (!(+$('pEvery').value >= 2)) e.push('探索の間隔は 2 m 以上');
   S.formErrors = e;
   const box = $('errBox');
@@ -377,11 +385,12 @@ function checkForm() {
 
 // 集水域の解析は位置・渓流の基準・0次谷の面積が同じなら使い回す
 function getSources(d) {
-  const za = d.outParams ? d.outParams.zeroArea : OUTFLOW_DEFAULTS.zeroArea;
+  const op = { ...OUTFLOW_DEFAULTS, ...(d.outParams || {}) };
+  const za = op.zeroArea, zm = op.zeroMode || 'head';
   // 出発点は堰堤のセルと堤軸のうち谷の中のセル (平らな谷底では平行な流れ筋も堤軸で受ける)
   const roots = d.result ? d.result.axisCells : [];
-  const key = d.idx + ':' + S.ctx.chThreshold + ':' + za + ':' + roots.length + ':' + (roots[0] ?? '') + ':' + (roots[roots.length - 1] ?? '');
-  if (d.srcKey !== key) { d.src = catchmentSources(S.ctx, d.idx, { zeroArea: za, roots }); d.srcKey = key; }
+  const key = d.idx + ':' + S.ctx.chThreshold + ':' + za + ':' + zm + ':' + roots.length + ':' + (roots[0] ?? '') + ':' + (roots[roots.length - 1] ?? '');
+  if (d.srcKey !== key) { d.src = catchmentSources(S.ctx, d.idx, { zeroArea: za, zeroMode: zm, roots }); d.srcKey = key; }
   return d.src;
 }
 
@@ -389,6 +398,7 @@ function clearDams() {
   stopPlay();
   for (const d of S.dams) disposeDam(d);
   S.dams = []; S.active = null; S.plan = null;
+  disposeSourceLines(); srcLabels = [];
   clearPatches();
   invalidateScan();
   renderPanel();
@@ -471,10 +481,16 @@ function routeAll() {
   }
 }
 
-/** スライダーの位置 → { normal: ふだんの土砂の進み 0〜1 (無ければ null), debris: 土石流の進み 0〜1 } */
+/**
+ * スライダーの位置 → { phase: 'normal' (ふだんの土砂) / 'debris' (大雨の土石流),
+ *   normal: ふだんの土砂の進み 0〜1 (無ければ null), debris: 土石流の進み 0〜1 }
+ * どちらの段階も、はじめの LEAD の間は土砂が出どころから流れてくる途中で、まだたまらない
+ */
+const ramp = (x) => Math.max(0, Math.min(1, (x - LEAD) / (1 - LEAD)));
 function stageOf(d, prog) {
-  if (!d.ntable) return { normal: null, debris: prog };
-  return { normal: Math.min(1, prog / P1), debris: Math.max(0, (prog - P1) / (1 - P1)) };
+  if (!d.ntable) return { phase: 'debris', normal: null, debris: ramp(prog) };
+  if (prog < P1) return { phase: 'normal', normal: ramp(prog / P1), debris: 0 };
+  return { phase: 'debris', normal: 1, debris: ramp((prog - P1) / (1 - P1)) };
 }
 
 /** 土石流の段階でたまる量: この堰堤でとまる量 (来る量と容量の小さいほう) を、進みに合わせて */
@@ -486,17 +502,23 @@ function progText(d) {
   const short = Math.round(prog * 100) + '%';
   if (!d || !d.result) return [short, ''];
   const r = d.result, st = stageOf(d, prog);
-  if (st.normal !== null && st.normal < 1) {
-    return [short, `① ふだんの土砂 (灰色) が上流から運ばれてきて、堰堤へ向かってたまる … 平常時堆砂面までの ${fmt(st.normal * 100)}% (${fmtV(r.Vnormal * st.normal)})`];
+  if (st.phase === 'normal') {
+    return [short, st.normal > 0
+      ? `① ふだんの土砂 (灰色) が何年もかけて上流から運ばれてきて、谷底をおおいながら堰堤に着き、堰堤の前から下からたまる … 平常時堆砂面までの ${fmt(st.normal * 100)}% (${fmtV(r.Vnormal * st.normal)})`
+      : '① ふだんの土砂 (灰色) が、何年もかけて上流の谷底から運ばれてくる …'];
   }
-  const Vin = debrisVin(d, st.debris), V = inflowOf(d), head = '土石流の土砂 (だいだい色) が上流から流れてきて、' + (d.ntable ? (r.damType === 'partial' ? 'ふだんの土砂の上' : '平常時堆砂面の上') + 'に' : '') + '堰堤へ向かってたまる';
-  const headN = (d.ntable ? '② ' : '') + head;
-  if (st.debris >= 1 && V > r.Vtrap && r.Vtrap > 0) return [short, `${d.ntable ? '② ' : ''}満砂。とめるのは ${fmtV(r.Vtrap)}、あふれた ${fmtV(V - r.Vtrap)} は下流へ`];
-  return [short, `${headN} … ${fmtV(Vin)}` + (V > 0 ? ` / とまる量 ${fmtV(Math.min(V, r.Vtrap))}` : '')];
+  const n = d.ntable ? '② ' : '';
+  const rain = `大雨 (24時間で ${fmt((d.outParams || OUTFLOW_DEFAULTS).rain24)} mm)`;
+  const Vin = debrisVin(d, st.debris), V = inflowOf(d);
+  if (st.debris >= 1 && V > r.Vtrap && r.Vtrap > 0) return [short, `${n}満砂。とめるのは ${fmtV(r.Vtrap)}、あふれた ${fmtV(V - r.Vtrap)} は下流へ`];
+  if (st.debris <= 0) return [short, `${n}${rain}。土がゆるんで土石流が起き、上流の出どころ (けずられる谷底・谷の奥) から土砂が流れ出す …`];
+  const on = d.ntable ? (r.damType === 'partial' ? 'ふだんの土砂の上に' : '平常時堆砂面の上に') : '';
+  return [short, `${n}${rain}の土石流の土砂 (だいだい色) が上流から流れてきて、${on}谷底をおおいながら堰堤に着き、堰堤の前から下からたまる … ${fmtV(Vin)}`
+    + (V > 0 ? ` / とまる量 ${fmtV(Math.min(V, r.Vtrap))}` : '')];
 }
 function showProg(d) { const [a, b] = progText(d); $('progV').textContent = a; $('progHelp').textContent = b; }
 
-// たまる様子: ふだんの土砂 (灰色) → 土石流の土砂 (だいだい色) の順に。どちらも上流から流れてきて、堰堤へ向かってたまる
+// たまる様子: ふだんの土砂 (灰色) → 土石流の土砂 (だいだい色) の順に。どちらも上流から流れてきて谷底をうすくおおい、堰堤の前から下からたまる
 function updateFill(d) {
   for (const k of ['fill', 'normal']) { disposeObj(d[k]); d[k] = null; }
   if (!d.result) return;
@@ -531,46 +553,137 @@ function updateFill(d) {
 }
 
 // ------------------------------------------------------------------ 土砂の出どころ
-function updateSources() {
-  const on = $('srcOn').checked && S.active;
-  $('srcBox').hidden = !on;
-  srcOverlay.visible = !!on;
-  for (const p of patches) p.over.visible = !!on;
-  if (!on) { clearPath(); return; }
-  const key = S.active.idx + ':' + S.ctx.chThreshold;
-  if (key === srcKey) return;
-  srcKey = key;
-  const src = getSources(S.active);
+// 流出土砂量の計算に使う出どころ (地図の色と表の色見本)。other = 集水域のそのほか (うすく)
+const SRC_COLORS = { other: [255, 255, 255], bed: [214, 96, 26], zero: [142, 68, 173], head: [186, 140, 214] };
+const SRC_ALPHA = { other: 50, bed: 235, zero: 225, head: 200 };
+let srcLines = null, srcLinesKey = '', srcLabels = [];
+
+/** 出どころを場所ごと・谷ごとに分けた結果 (位置・渓流の基準・幅と深さが同じなら使い回す。雨には関係しない) */
+function getShares(d) {
+  if (!d || !d.result || !d.out || d.out.error) return null;
+  const src = getSources(d), o = d.out.o;
+  const key = d.srcKey + '|' + [o.bdMode, o.bedWidth, o.bedDepth, o.zeroWidth, o.zeroDepth, o.slideMode].join(':');
+  if (d.shKey !== key) { d.shares = sourceShares(S.ctx, src, d.out); d.shKey = key; }
+  return d.shares;
+}
+
+/** 重ね表示の色を塗る。mode: 'calc' = 計算に使う出どころ / 'terrain' = 地形の色分け */
+function paintSources(src, mode, zeroOn) {
   const { W, H } = S.ctx;
   const data = srcTex.image.data;
   data.fill(0);
-  const alpha = [70, 235, 220, 200, 170, 190];
-  for (let k = 0; k < src.cells.length; k++) {
-    const i = src.cells[k], c = src.cls[k];
-    const r = (i / W) | 0, col = i % W;
-    // DataTexture は下の行が先頭なので上下を入れ替える
-    const p = ((H - 1 - r) * W + col) * 4;
-    const rgb = SOURCE_CLASSES[c].color;
-    data[p] = rgb[0]; data[p + 1] = rgb[1]; data[p + 2] = rgb[2]; data[p + 3] = alpha[c];
-  }
-  // 渓床は細いので、まわり1セルも同じ色で太らせる
-  for (let k = 0; k < src.cells.length; k++) {
-    const c = src.cls[k]; if (c !== 1 && c !== 2) continue;
-    const i = src.cells[k], r = (i / W) | 0, col = i % W;
+  // DataTexture は下の行が先頭なので上下を入れ替える
+  const px = (r, c) => ((H - 1 - r) * W + c) * 4;
+  const put = (p, rgb, a) => { data[p] = rgb[0]; data[p + 1] = rgb[1]; data[p + 2] = rgb[2]; data[p + 3] = a; };
+  // 渓床や谷筋は細いので、まわり 1 セルも同じ色で太らせる (base(アルファ) が真の所だけ)
+  const widen = (i, rgb, a, base) => {
+    const r = (i / W) | 0, c = i % W;
     for (const [dr, dc] of [[0, 1], [0, -1], [1, 0], [-1, 0]]) {
-      const rr = r + dr, cc = col + dc;
+      const rr = r + dr, cc = c + dc;
       if (rr < 0 || cc < 0 || rr >= H || cc >= W) continue;
-      const p = ((H - 1 - rr) * W + cc) * 4;
-      if (data[p + 3] === alpha[1] || data[p + 3] === 0) continue;
-      const rgb = SOURCE_CLASSES[c].color;
-      data[p] = rgb[0]; data[p + 1] = rgb[1]; data[p + 2] = rgb[2]; data[p + 3] = alpha[c];
+      const p = px(rr, cc);
+      if (base(data[p + 3])) put(p, rgb, a);
+    }
+  };
+  const { cells } = src;
+  if (mode === 'terrain') {
+    const alpha = [70, 235, 220, 200, 170, 190];
+    for (let k = 0; k < cells.length; k++) put(px((cells[k] / W) | 0, cells[k] % W), SOURCE_CLASSES[src.cls[k]].color, alpha[src.cls[k]]);
+    for (let k = 0; k < cells.length; k++) {
+      const c = src.cls[k]; if (c !== 1 && c !== 2) continue;
+      widen(cells[k], SOURCE_CLASSES[c].color, alpha[c], (a) => a !== 0 && a !== alpha[1]);
+    }
+  } else {
+    const cat = (k) => { const t = src.kind[k]; return t === 1 ? 'bed' : !zeroOn || !t ? 'other' : t === 2 ? 'zero' : 'head'; };
+    for (let k = 0; k < cells.length; k++) { const c = cat(k); put(px((cells[k] / W) | 0, cells[k] % W), SRC_COLORS[c], SRC_ALPHA[c]); }
+    const isOther = (a) => a === SRC_ALPHA.other;
+    for (const want of ['bed', 'zero', 'head']) {
+      for (let k = 0; k < cells.length; k++) if (cat(k) === want) widen(cells[k], SRC_COLORS[want], SRC_ALPHA[want], isOther);
     }
   }
   srcTex.needsUpdate = true;
+}
+
+/** 出どころから堰堤までの流れの線 (渓床と 0次谷の谷筋・最上端〜分水嶺) */
+function buildSourceLines(d, zeroOn) {
+  disposeSourceLines();
+  const src = getSources(d), rec = S.ctx.rec;
+  const pos = [], col = [];
+  const cBed = new THREE.Color(0xffe3a3), cZero = new THREE.Color(0xf3e0ff);
+  for (let k = src.nRoot; k < src.cells.length; k++) {
+    const t = src.kind[k];
+    if (!t || (t > 1 && !zeroOn)) continue;
+    const i = src.cells[k], a = cellXYZ(i, 1.6), b = cellXYZ(rec[i], 1.6);
+    pos.push(a.x, a.y, a.z, b.x, b.y, b.z);
+    const c = t === 1 ? cBed : cZero;
+    col.push(c.r, c.g, c.b, c.r, c.g, c.b);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  srcLines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true }));
+  srcLines.renderOrder = 5;
+  srcLines.visible = false;
+  world.add(srcLines);
+}
+function disposeSourceLines() {
+  if (srcLines) { world.remove(srcLines); srcLines.geometry.dispose(); srcLines.material.dispose(); srcLines = null; }
+  srcLinesKey = '';
+}
+
+function updateSources() {
+  const d = S.active && S.active.result ? S.active : null;
+  const on = $('srcOn').checked && !!d;
+  const mode = $('srcMode').value;
+  $('srcBox').hidden = !on;
+  srcOverlay.visible = on;
+  for (const p of patches) p.over.visible = on;
+  if (!on) clearPath();
+  if (!d) { if (srcLines) srcLines.visible = false; srcLabels = []; return; }
+  const src = getSources(d), sh = getShares(d), zeroOn = !!(sh && sh.zeroOn);
+  // 線と谷ごとの割合は、再生で土石流が流れてくるときにも使う (チェックが無くても作っておく)
+  const lk = d.srcKey + ':' + zeroOn;
+  if (lk !== srcLinesKey) { buildSourceLines(d, zeroOn); srcLinesKey = lk; }
+  srcLabels = sh ? sh.branches : [];
+  srcLines.visible = on && mode === 'calc';
+  if (!on) return;
+  const key = d.srcKey + ':' + mode + ':' + zeroOn;
+  if (key !== srcKey) { srcKey = key; paintSources(src, mode, zeroOn); }
+  $('srcTable').innerHTML = (mode === 'calc' ? sourceRows(d, src, sh) : terrainRows(src)).map(row).join('');
+}
+
+/** 表: 計算に使う出どころ (どこから・どれだけ) */
+function sourceRows(d, src, sh) {
+  const o = d.out;
+  if (!o || o.error) return [['流出土砂量を計算できません', '—']];
+  const oo = o.o;
+  const chip = (k) => `<i style="background:rgb(${SRC_COLORS[k].join(',')})"></i>`;
+  const rows = [
+    ['<b>上流で動ける土砂 (出どころの合計)</b>', `<b>${fmtV(o.Vmovable)}</b>`],
+    [chip('bed') + '谷底がけずられる (渓床)', `${fmt(o.L11)} m × 幅 ${fmt(o.Bd, 1)} m × 深さ ${fmt(oo.bedDepth, 1)} m<br>= ${fmtV(o.Vbed)}`],
+    [chip('zero') + '谷のいちばん奥が崩れる (0次谷)',
+      oo.slideMode === 'zero' ? `${fmt(o.L12)} m × 幅 ${fmt(oo.zeroWidth, 1)} m × 深さ ${fmt(oo.zeroDepth, 1)} m<br>= ${fmtV(o.Vslide)}`
+        : oo.slideMode === 'survey' ? `調査値 ${fmtV(o.Vslide)}<br>(場所が分からないので地図には出しません)` : '入れない'],
+    [`大雨 ${fmt(oo.rain24)} mm で水が運べる土砂`, fmtV(o.Vcarry)],
+    ['<b>→ 堰堤の地点に来る量 (小さいほう)</b>', `<b>${fmtV(o.V)}</b>`],
+  ];
+  const f = d.flow, upCap = S.series && f && f.upCaptured > 0;
+  if (upCap) rows.push(['上流の堰堤でとめる量を引くと', `${fmtV(f.inflow)}`]);
+  if (sh && sh.total > 0) {
+    rows.push(['<b>谷ごとの割合</b> (地図の %)', upCap ? '上流の堰堤より上の出どころも入れた割合' : '']);
+    for (const b of sh.branches) rows.push([`　${b.name}`, `${fmt(100 * b.share)}% (${fmtV(b.V)})`]);
+    if (sh.restN) rows.push([`　そのほかの小さな谷 (${sh.restN} 本)`, `${fmt(100 * sh.restShare)}% (${fmtV(sh.rest)})`]);
+  }
+  rows.push(['集水域の面積', `${fmt(src.total / 1e6, 3)} km²`], ['いちばん遠い地点まで (流れに沿って)', fmt(src.farthest) + ' m']);
+  return rows;
+}
+
+/** 表: 地形の色分け (崩れやすい斜面など。計算には使わない目安) */
+function terrainRows(src) {
   const ha = (m2) => fmt(m2 / 1e4, 2) + ' ha';
   const pct = (m2) => fmt(100 * m2 / src.total, 1) + '%';
   const chip = (c) => `<i style="background:rgb(${SOURCE_CLASSES[c].color.join(',')})"></i>`;
-  const rows = [
+  return [
     ['集水域の面積', `${fmt(src.total / 1e6, 3)} km²`],
     ['いちばん遠い地点まで (流れに沿って)', fmt(src.farthest) + ' m'],
     ['集水域の高低差', fmt(src.relief) + ' m'],
@@ -581,7 +694,124 @@ function updateSources() {
     [chip(5) + '削る力の強い小さな谷 (SPI上位)', `${ha(src.area[5])} (${pct(src.area[5])})`],
     [chip(0) + 'その他', `${ha(src.area[0])} (${pct(src.area[0])})`],
   ];
-  $('srcTable').innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+}
+
+// ------------------------------------------------------------------ 再生: 出どころから流れてくる土砂のつぶ
+const NPART = 600;
+const partGeo = new THREE.BufferGeometry();
+partGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NPART * 3), 3));
+const partMat = new THREE.PointsMaterial({ size: 6, sizeAttenuation: false, map: dotTexture(), transparent: true, alphaTest: 0.2, depthWrite: false });
+const parts = new THREE.Points(partGeo, partMat);
+parts.frustumCulled = false; parts.visible = false; parts.renderOrder = 6;
+world.add(parts);
+const PT = {
+  d: null, res: null, sh: null, phase: '', n: 0, cells: null, cum: null, mask: null, gen: 0, speed: 100, pulse: 0,
+  cur: new Int32Array(NPART), t: new Float32Array(NPART), sp: new Float32Array(NPART), wait: new Float32Array(NPART),
+};
+
+function dotTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 32;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(16, 16, 2, 16, 16, 15);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.65, 'rgba(255,255,255,0.95)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(16, 16, 15, 0, Math.PI * 2); g.fill();
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+/** いまのスライダーの位置で流れてくる土砂: 'normal' (ふだん) / 'debris' (大雨の土石流) / '' (流れていない) */
+function flowPhase(d) {
+  if (!d || !d.result) return '';
+  const prog = +$('prog').value / 100;
+  if (prog <= 0 || prog >= 1) return '';
+  const st = stageOf(d, prog);
+  if (st.phase === 'normal') return d.result.Vnormal > 0 ? 'normal' : '';
+  return inflowOf(d) > 0 && d.result.Vtrap > 0 ? 'debris' : '';
+}
+
+/** つぶの出どころと、消える所 (堆砂の範囲と堤軸) を決める */
+function setupParticles(d, phase) {
+  const src = getSources(d), sh = getShares(d), r = d.result, n = S.ctx.n;
+  Object.assign(PT, { d, res: r, sh, phase, n: 0 });
+  if (!sh) return;
+  if (!PT.mask || PT.mask.length !== n) { PT.mask = new Int32Array(n); PT.gen = 0; }
+  const g = ++PT.gen, mask = PT.mask;
+  // 堆砂の範囲に入ったつぶは、たまる土砂の一部になる (消して、出どころからまた流す)
+  for (const i of (phase === 'normal' ? r.normalCells : r.cells) || []) mask[i] = g;
+  for (let k = 0; k < src.nRoot; k++) mask[src.cells[k]] = g;
+  // まとめて計算: ほかの堰堤の堆砂の範囲と堤軸でも止まる (上流の堰堤を通りぬけない)
+  if (S.series) {
+    for (const x of S.dams) {
+      if (x === d || !x.result) continue;
+      for (const i of x.result.cells || []) mask[i] = g;
+      for (const i of x.result.axisCells || []) mask[i] = g;
+    }
+  }
+  // 出どころ: 土石流は渓床と 0次谷、ふだんの土砂は渓床から。量の多い所ほど多く出す
+  const cells = [], cum = [];
+  let s = 0;
+  for (let k = src.nRoot; k < src.cells.length; k++) {
+    const v = sh.vol[k], i = src.cells[k];
+    if (!(v > 0) || (phase === 'normal' && src.kind[k] !== 1) || mask[i] === g) continue;
+    s += v; cells.push(i); cum.push(s);
+  }
+  PT.cells = Int32Array.from(cells); PT.cum = Float64Array.from(cum); PT.n = cells.length;
+  PT.speed = Math.max(60, src.farthest / 1.8); // いちばん遠い所から 2 秒ほどで着く速さ (見た目)
+  for (let k = 0; k < NPART && PT.n; k++) { respawn(k); PT.wait[k] = playing ? Math.random() * 1.2 : 0; }
+  // ふだんの土砂は灰色の堆砂と同じ系統の色。森の上でも見えるように明るめにする
+  partMat.color.set(phase === 'normal' ? 0xe6e0d2 : 0xff8a1c);
+  partMat.size = phase === 'normal' ? 5 : 6;
+}
+function respawn(k) {
+  const x = Math.random() * PT.cum[PT.n - 1];
+  let lo = 0, hi = PT.n - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (PT.cum[m] < x) lo = m + 1; else hi = m; }
+  PT.cur[k] = PT.cells[lo]; PT.t[k] = Math.random(); PT.sp[k] = PT.speed * (0.7 + 0.6 * Math.random()); PT.wait[k] = 0;
+}
+
+/** 毎フレーム: つぶを流れに沿って下流へ動かす。土石流のときは出どころの線を点滅させる */
+function updateParticles(dt) {
+  // ■ で止めているあいだ (や手でスライダーを動かしたとき) は、つぶと線の点滅も止める
+  if (!playing) dt = 0;
+  const d = S.active, phase = flowPhase(d);
+  if (!phase) {
+    if (PT.phase) { PT.phase = ''; PT.d = null; parts.visible = false; restoreSourceLines(); }
+    return;
+  }
+  if (PT.d !== d || PT.res !== d.result || PT.sh !== getShares(d) || PT.phase !== phase) setupParticles(d, phase);
+  parts.visible = PT.n > 0;
+  if (PT.n) {
+    const { W, cell, rec } = S.ctx, zd = S.zd, zmin = S.meta.zmin, mask = PT.mask, g = PT.gen;
+    const pos = partGeo.attributes.position.array;
+    for (let k = 0; k < NPART; k++) {
+      if (PT.wait[k] > 0) { PT.wait[k] -= dt; pos[k * 3 + 1] = -1e6; continue; }
+      let c = PT.cur[k], t = PT.t[k], s = PT.sp[k] * dt;
+      for (let step = 0; step < 64 && s > 0; step++) {
+        const r = rec[c];
+        if (r < 0 || mask[c] === g) break;
+        const L = (c % W !== r % W && ((c / W) | 0) !== ((r / W) | 0) ? Math.SQRT2 : 1) * cell;
+        const left = (1 - t) * L;
+        if (s < left) { t += s / L; s = 0; } else { s -= left; c = r; t = 0; }
+      }
+      if (rec[c] < 0 || mask[c] === g) { respawn(k); c = PT.cur[k]; t = PT.t[k]; }
+      PT.cur[k] = c; PT.t[k] = t;
+      const r = rec[c];
+      const x0 = (c % W) * cell, z0 = ((c / W) | 0) * cell, x1 = (r % W) * cell, z1 = ((r / W) | 0) * cell;
+      pos[k * 3] = x0 + (x1 - x0) * t;
+      pos[k * 3 + 1] = zd[c] + (zd[r] - zd[c]) * t - zmin + 3;
+      pos[k * 3 + 2] = z0 + (z1 - z0) * t;
+    }
+    partGeo.attributes.position.needsUpdate = true;
+  }
+  if (phase === 'debris' && srcLines) {
+    PT.pulse += dt;
+    srcLines.visible = true;
+    srcLines.material.opacity = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(PT.pulse * 5));
+  } else restoreSourceLines();
+}
+function restoreSourceLines() {
+  if (!srcLines) return;
+  srcLines.material.opacity = 1;
+  srcLines.visible = srcOverlay.visible && $('srcMode').value === 'calc';
 }
 
 function clearPath() {
@@ -811,6 +1041,17 @@ function renderPanel() {
   for (const id of ['pRemRow', 'pNormRow', 'pNormHelp']) $(id).style.display = closed ? '' : 'none';
   $('pPermRow').style.display = tk === 'partial' ? '' : 'none';
   showProg(d);
+  // 大雨の量と、来る土砂の関係 (水が運べる量で決まるか、上流で動ける土砂を使い切るか)
+  const ro = d && d.result && d.out && !d.out.error ? d.out : null;
+  $('rainHelp').hidden = !ro;
+  if (ro) {
+    $('rainHelp').innerHTML = ro.limitedBy === 'carry'
+      ? `この雨で水が運べる土砂 <b>${fmtV(ro.Vcarry)}</b> が上流から流れ出します。雨がふえると だいだい色 (土石流の土砂) もふえます (上流で動ける土砂 ${fmtV(ro.Vmovable)} まで)。`
+      : `この雨なら、上流で動ける土砂 <b>${fmtV(ro.Vmovable)}</b> を全部運べます (水が運べるのは ${fmtV(ro.Vcarry)})。これより雨をふやしても、来る量は同じです。`;
+    // まとめて計算: 上流の堰堤でとめる分を引いた量が、この堰堤に来る
+    const f = d.flow;
+    if (S.series && f && f.upCaptured > 0) $('rainHelp').innerHTML += ` 上流の堰堤でとめる ${fmtV(f.upCaptured)} を引いて、この堰堤に来るのは <b>${fmtV(f.inflow)}</b>。`;
+  }
   if (d && d.result) {
     const r = d.result, o = d.out, src = d.src;
     const [X, Y] = toXY(d.idx);
@@ -925,14 +1166,18 @@ function setForm(p, o) {
   $('pWin').value = p.slopeWindow; $('pB').value = p.crestWidth;
   $('pUp').value = p.upSlope; $('pDn').value = p.downSlope;
   $('pNw').value = p.notchWidth; $('pNd').value = p.notchDepth;
-  $('oRain').value = o.rain24; $('oBd').value = o.bedWidth; $('oDe').value = o.bedDepth;
+  $('oRain').value = o.rain24; $('oRainR').value = o.rain24; $('oBd').value = o.bedWidth; $('oDe').value = o.bedDepth;
   $('oBdMode').value = o.bdMode; $('oSlMode').value = o.slideMode; $('oZb').value = o.zeroWidth; $('oZd').value = o.zeroDepth;
-  $('oZa').value = o.zeroArea; $('oSv').value = o.slideSurvey; $('oMin').checked = o.baseMin;
+  $('oSv').value = o.slideSurvey; $('oMin').checked = o.baseMin;
   $('oKv').value = o.voids; $('oPhi').value = o.phi; $('oSig').value = o.sigma; $('oRho').value = o.rho; $('oCs').value = o.cStar;
   syncOutForm();
 }
 
 function selectDam(x) {
+  // 入力したばかりで、まだ次の描画で反映していない変更は、選び直す前に今の堰堤へ入れる
+  if (pending && S.active && S.active !== x && checkForm()) {
+    S.active.params = params(); S.active.outParams = outParams(); refresh(S.active);
+  }
   stopPlay();
   const old = S.active;
   S.active = x;
@@ -1077,6 +1322,11 @@ function updateLabels() {
   const items = [];
   for (const d of S.dams) items.push({ i: d.idx, h: d.result.height + 4, text: `堰堤 ${d.id}`, cls: 'dam' + (d === S.active ? ' active' : ''), dam: d });
   S.best.forEach((b, k) => items.push({ i: b.dam, h: 6, text: `候補 ${k + 1}`, cls: '', best: b }));
+  // 土砂の出どころ: 谷ごとの割合 (地図に出しているとき・再生で土石流が流れてくるとき)
+  if (S.active && srcLabels.length && ((srcOverlay.visible && $('srcMode').value === 'calc') || PT.phase === 'debris')) {
+    const upNote = S.series && S.active && S.active.flow && S.active.flow.upCaptured > 0 ? ' (上流の堰堤より上も含む)' : '';
+    for (const b of srcLabels) items.push({ i: b.label, h: 3, text: `${b.name} ${fmt(100 * b.share)}%${upNote}`, cls: 'src' });
+  }
   while (labelBox.children.length < items.length) {
     const el = document.createElement('div'); el.className = 'pin'; labelBox.appendChild(el);
   }
@@ -1091,7 +1341,7 @@ function updateLabels() {
     el.textContent = it.text; el.className = 'pin ' + it.cls;
     el.onclick = () => {
       if (it.dam) selectDam(it.dam);
-      else placeDam(it.best.dam);
+      else if (it.best) placeDam(it.best.dam);
     };
   });
 }
@@ -1137,7 +1387,7 @@ canvas.addEventListener('pointermove', (e) => {
 
 let pending = false;
 const DAM_IDS = ['pH', 'pRatio', 'pNorm', 'pPerm', 'pWin', 'pB', 'pUp', 'pDn', 'pNw', 'pNd'];
-const OUT_IDS = ['oRain', 'oBd', 'oDe', 'oZb', 'oZd', 'oZa', 'oSv', 'oKv', 'oPhi', 'oSig', 'oRho', 'oCs'];
+const OUT_IDS = ['oRain', 'oBd', 'oDe', 'oZb', 'oZd', 'oSv', 'oKv', 'oPhi', 'oSig', 'oRho', 'oCs'];
 function onParam(damChanged) {
   if (damChanged && (S.scan || S.scanning)) {
     invalidateScan();
@@ -1167,6 +1417,10 @@ $('planOn').addEventListener('change', () => {
   renderPanel();
 });
 for (const id of ['oBdMode', 'oSlMode', 'oMin']) $(id).addEventListener('change', () => { syncOutForm(); onParam(false); });
+// 大雨の量: スライダーと数字の欄は同じ値
+$('oRainR').addEventListener('input', () => { $('oRain').value = $('oRainR').value; onParam(false); });
+// 数字の欄が空・正しくないあいだは、スライダーを動かさない (空だとスライダーが真ん中に飛ぶ)
+$('oRain').addEventListener('input', () => { const t = $('oRain').value, v = +t; if (t !== '' && v > 0) $('oRainR').value = v; });
 $('pEvery').addEventListener('input', () => checkForm());
 function syncOutForm() {
   $('oBdRow').style.display = $('oBdMode').value === 'manual' ? '' : 'none';
@@ -1190,7 +1444,7 @@ $('bPlay').onclick = () => {
   if (playing) { stopPlay(); return; }
   const d = S.active; if (!d) return;
   $('bPlay').textContent = '■';
-  const t0 = performance.now(), dur = d.ntable ? 7000 : 5000;
+  const t0 = performance.now(), dur = d.ntable ? 9000 : 6000;
   const tick = () => {
     if (S.active !== d) { stopPlay(); return; }
     const t = Math.min(1, (performance.now() - t0) / dur);
@@ -1220,6 +1474,7 @@ $('bDel').onclick = () => {
 };
 $('bCsv').onclick = exportCSV;
 $('srcOn').addEventListener('change', updateSources);
+$('srcMode').addEventListener('change', updateSources);
 $('bChartClose').onclick = () => invalidateScan();
 window.addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
@@ -1231,7 +1486,13 @@ window.addEventListener('keydown', (e) => {
 world.scale.y = +$('exag').value;
 setForm(DEFAULTS, OUTFLOW_DEFAULTS); // 入力欄の初期値を計算の標準値にそろえる
 checkForm();
-renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); updateLabels(); });
+let lastFrame = performance.now();
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+  if (S.ctx) updateParticles(dt);
+  controls.update(); renderer.render(scene, camera); updateLabels();
+});
 resize();
 loadIndex().catch((e) => { $('loading').textContent = '読み込みに失敗しました: ' + e.message; console.error(e); });
 // 「?」を押すと、その行の下に説明を出す (もう一度押すと消す)
@@ -1244,4 +1505,7 @@ document.addEventListener('click', (e) => {
   const box = document.createElement('div'); box.className = 'qbox'; box.textContent = q.dataset.h;
   host.after(box); q.classList.add('on');
 }, true);
-window.DamSight = { S, placeDam, selectDam, runScan, setLayer, refresh, camera, controls, dbg: { patches: () => patches, holeRects, terrain: () => terrain } }; // 確認・自動テスト用
+window.DamSight = {
+  S, placeDam, selectDam, runScan, setLayer, refresh, camera, controls,
+  dbg: { patches: () => patches, holeRects, terrain: () => terrain, PT, parts, srcLabels: () => srcLabels, srcLines: () => srcLines, getShares },
+}; // 確認・自動テスト用

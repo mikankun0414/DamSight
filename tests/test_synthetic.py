@@ -29,3 +29,8 @@ def test_regress_js():
 def test_variety_js():
     """堰堤の種類・水通し (袖)・同じ計画の複数の堰堤"""
     run_js('variety.test.mjs')
+
+
+def test_sources_js():
+    """土砂の出どころ (場所ごと・谷ごとの量が流出土砂量の式と合う)"""
+    run_js('sources.test.mjs')

@@ -26,6 +26,10 @@
         <select id="pType"><option value="closed">不透過型 (コンクリート)</option><option value="partial">部分透過型 (上がスリット)</option><option value="open">透過型 (鋼製の格子)</option><option value="slit">透過型 (コンクリートスリット)</option></select></label>
       <label class="row" id="pPermRow"><span>透過部の高さ (m) <i class="q" data-h="部分透過型の、上のすき間 (スリット) の部分の高さ。ふだんの土砂はその下端 (天端 − この高さ) までたまり、その上〜計画堆砂面がためられる量 (指針 図-13)。">?</i></span><input id="pPerm" type="number" min="0.5" max="30" step="0.5" value="5"></label>
       <label class="row check" id="pRemRow"><span><input id="pRem" type="checkbox"> 除石する前提 <i class="q" data-h="除石 (たまった土砂の取り除き) で、ふだんたまる分の空きも確保する場合 (指針 p.47)。">?</i></span></label>
+      <label class="row"><span>大雨 (24時間) <i class="q" data-h="土石流を起こす大雨の、24時間にふる雨の量。雨が多いほど水が運べる土砂がふえ、だいだい色 (土石流の土砂) がふえます。ただし、上流で動ける土砂 (出どころの合計) より多くはなりません。指針では計画規模 (たとえば 100 年に 1 回) の雨を使います (式(6))。">?</i></span>
+        <span><input id="oRainR" type="range" min="10" max="1500" step="1" value="300"> <input id="oRain" class="num" type="number" min="10" max="1500" step="10" value="300"> mm</span>
+      </label>
+      <div class="help" id="rainHelp" hidden></div>
     </section>
 
     <div id="errBox" class="errbox" hidden></div>
@@ -35,7 +39,7 @@
       <div id="resultBody" hidden>
         <div class="big">
           <div><span id="rVLabel">ためられる量</span><b id="rV"></b></div>
-          <div class="out"><span>上流から来る量 <i class="q" data-h="計画流出土砂量。1回の土石流で上流から出てくる土砂の量 (指針の式で概算)。条件は下の「流出土砂量の条件」。まとめて計算するときは、上流の堰堤でとめる分を引いた量。">?</i></span><b id="rOut"></b></div>
+          <div class="out"><span>上流から来る量 <i class="q" data-h="計画流出土砂量。上の「大雨」のときの 1 回の土石流で、上流から出てくる土砂の量 (指針の式で概算)。ほかの条件は下の「流出土砂量の条件」。まとめて計算するときは、上流の堰堤でとめる分を引いた量。">?</i></span><b id="rOut"></b></div>
           <div class="note" id="rOutNote" hidden></div>
           <div class="out"><span>下流へ出る量</span><b id="rPass"></b></div>
         </div>
@@ -59,8 +63,11 @@
           <button id="bAdd">＋ 比較に残す</button>
           <button id="bDel">消す</button>
         </div>
-        <label class="row check"><span><input id="srcOn" type="checkbox"> 土砂の出どころを色分け <i class="q" data-h="堰堤に流れ込む範囲を色分けします。地図にマウスを置くと、そこから堰堤までの流れを線で示します。">?</i></span></label>
-        <div id="srcBox" hidden><table class="kv" id="srcTable"></table></div>
+        <label class="row check"><span><input id="srcOn" type="checkbox"> 土砂の出どころ (上流のどこから来るか) <i class="q" data-h="土石流の土砂が出る場所 (けずられる谷底と、谷のいちばん奥のくぼみ = 0次谷) に色をつけ、そこから堰堤までの流れを線で出します。地図の % は、出どころの土砂のうち、その谷から出る割合です。地図にマウスを置くと、そこから堰堤までの流れも線で示します。">?</i></span></label>
+        <div id="srcBox" hidden>
+          <label class="row">表示 <select id="srcMode"><option value="calc">土砂が出る場所 (計算に使う所)</option><option value="terrain">地形の色分け (崩れやすい斜面など)</option></select></label>
+          <table class="kv" id="srcTable"></table>
+        </div>
         <details>
           <summary>計算の内訳</summary>
           <table class="kv" id="rTable"></table>
@@ -112,17 +119,15 @@
 
       <details>
         <summary>流出土砂量の条件 <span class="tag">仮の値</span></summary>
-        <div class="note">来る量 = 「上流で動きうる土砂」と「水が運べる土砂」の小さいほう (指針の考え方)。仮の値は現地調査の値に置き換えてください。</div>
-        <label class="row">24時間雨量 (mm)<input id="oRain" type="number" min="10" max="1500" step="10" value="300"></label>
+        <div class="note">来る量 = 「上流で動きうる土砂」と「水が運べる土砂」の小さいほう (指針の考え方)。雨の量は上の「大雨の量」。仮の値は現地調査の値に置き換えてください。</div>
         <label class="row"><span>渓床幅 B<sub>d</sub> <i class="q" data-h="指針では現地調査で決めます (p.14)。「LPから推定」は地形からの目安です。">?</i></span>
           <select id="oBdMode"><option value="manual">入力する</option><option value="dem">LPから推定 (参考)</option></select></label>
         <label class="row" id="oBdRow">　B<sub>d</sub> (m)<input id="oBd" type="number" min="0.5" max="50" step="0.5" value="5"></label>
         <label class="row"><span>侵食深 D<sub>e</sub> (m) <i class="q" data-h="標準値はありません。調査例では 0.7〜3.9 m (p.16)。">?</i></span><input id="oDe" type="number" min="0" max="10" step="0.1" value="1.0"></label>
-        <label class="row"><span>0次谷・崩壊の土砂 <i class="q" data-h="渓流 (青い線) の上端より上の浅い谷筋の土砂 (指針 式(4)(5))。">?</i></span>
+        <label class="row"><span>0次谷・崩壊の土砂 <i class="q" data-h="渓流 (青い線) の上のはしから尾根 (流域のいちばん遠い分水嶺) までの、浅い谷 (0次谷) がくずれる土砂。長さ × 幅 × 深さ (指針 式(4)(5)、図-6)。上のはしごとにいちばん長い 1 本だけで、横から入る浅い谷 (支渓) はまだ入れていません。">?</i></span>
           <select id="oSlMode"><option value="zero">0次谷の式</option><option value="survey">調査値を入れる</option><option value="none">入れない</option></select></label>
         <label class="row" data-sl="zero">　0次谷の B<sub>d</sub> (m)<input id="oZb" type="number" min="0.5" max="20" step="0.5" value="2"></label>
         <label class="row" data-sl="zero">　0次谷の D<sub>e</sub> (m)<input id="oZd" type="number" min="0" max="5" step="0.1" value="0.5"></label>
-        <label class="row" data-sl="zero">　0次谷とみなす集水 (m²)<input id="oZa" type="number" min="100" max="20000" step="100" value="1000"></label>
         <label class="row" data-sl="survey">　崩壊土砂量 (m³)<input id="oSv" type="number" min="0" step="100" value="0"></label>
         <label class="row check"><span><input id="oMin" type="checkbox"> 1,000 m³ の下限を使う <i class="q" data-h="流域の出口 (計画基準点) だけの決まり。堰堤の地点ではふつう使いません (p.11)。">?</i></span></label>
         <div class="sub2">係数</div>
@@ -142,6 +147,7 @@
   <main id="view">
     <canvas id="three"></canvas>
     <div id="labels"></div>
+    <div id="navhelp">左ドラッグ: 移動 / 右ドラッグ: 回転・傾き / ホイール: 拡大縮小 / クリック: 堰堤を置く</div>
     <div id="status"></div>
     <div id="loading">読み込み中…</div>
     <div id="chartWrap" hidden>

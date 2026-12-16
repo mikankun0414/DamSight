@@ -48,17 +48,18 @@ test('たまる様子の表: ふだんの土砂も土石流も上流から来る
   assert.ok(near(r.capture, r.Vfull - r.Vnormal, 1e-9), '計画捕捉量 = 計画堆砂面まで − 平常時堆砂面まで');
   // どちらも単調に増える
   for (const t of [tn, td]) for (let k = 1; k < t.vs.length; k++) assert.ok(t.vs[k] >= t.vs[k - 1] - 1e-6);
-  // 上流から来る: 途中の段階では、たまった所のいちばん下流の端が堰堤から離れていて、進むほど堰堤に近づく
+  // 上流から来る: はじめ (t < 0.25) は薄い層の先端が上流から堰堤へ進む。そのあと堰堤の前から面が上がる
   for (const [mode, opt] of [['normal', p], ['onNormal', p], ['onBed', { ...p, damType: 'open' }]]) {
-    let prevNear = Infinity, prevFar = 0;
-    for (const t of [0.2, 0.4, 0.6, 0.8, 1]) {
+    let prevNear = Infinity, prevFar = 0, prevA = -Infinity;
+    for (const t of [0.05, 0.15, 0.25, 0.5, 0.75, 1]) {
       const f = fillSurface(ctx, damB, opt, mode, t);
       const dist = Array.from(f.cells, (i) => (350 - Math.floor(i / W)) * CELL);
       const nearest = Math.min(...dist), farthest = Math.max(...dist);
-      if (t <= 0.4) assert.ok(nearest >= 30, `${mode} t=${t}: 堰堤から ${nearest} m の所にもうたまっている`);
+      if (t <= 0.15) assert.ok(nearest >= 30, `${mode} t=${t}: 堰堤から ${nearest} m の所にもうたまっている`);
       assert.ok(nearest <= prevNear + 1e-9, `${mode} t=${t}: 先端が上流へ戻った`);
       assert.ok(farthest >= prevFar - 2 * CELL, `${mode} t=${t}: 上流の端が下がった`);
-      prevNear = nearest; prevFar = farthest;
+      assert.ok(f.anchor >= prevA - 1e-9, `${mode} t=${t}: 堰堤の位置の面が下がった`);
+      prevNear = nearest; prevFar = farthest; prevA = f.anchor;
     }
     assert.ok(prevNear <= 2 * CELL, `${mode}: 最後に堰堤まで届いていない (${prevNear} m)`);
   }

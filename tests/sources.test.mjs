@@ -1,0 +1,197 @@
+// 土砂の出どころ (流出土砂量の計算に使う場所) を場所ごと・谷ごとに分けるテスト
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { evalDam, catchmentSources, outflowVolume, sourceShares, stepLen, mainDonor } from '../web/js/core.js';
+import { terrain } from './helpers.mjs';
+
+/** 渓流の上のはし h から、渓流でないセルを通って上流へ行く最長の道の長さ (テスト用に別に数える) */
+function longestUp(ctx, h) {
+  const { donorStart, donors, isCh } = ctx;
+  const order = [h];
+  for (let a = 0; a < order.length; a++) {
+    const c = order[a];
+    for (let q = donorStart[c]; q < donorStart[c + 1]; q++) if (!isCh[donors[q]]) order.push(donors[q]);
+  }
+  const up = new Map();
+  for (let a = order.length - 1; a >= 0; a--) {
+    const c = order[a];
+    let m = 0;
+    for (let q = donorStart[c]; q < donorStart[c + 1]; q++) {
+      const d = donors[q]; if (isCh[d]) continue;
+      const v = up.get(d) + stepLen(ctx, d, c); if (v > m) m = v;
+    }
+    up.set(c, m);
+  }
+  return up.get(h);
+}
+/** 集水域の中の、渓流の上のはし (渓流で、上流に渓流のセルが無い) */
+function channelHeads(ctx, src) {
+  const out = [];
+  for (const c of src.cells) {
+    if (!ctx.isCh[c]) continue;
+    let ch = false;
+    for (let q = ctx.donorStart[c]; q < ctx.donorStart[c + 1]; q++) if (ctx.isCh[ctx.donors[q]]) ch = true;
+    if (!ch) out.push(c);
+  }
+  return out;
+}
+
+// 本川 (北→南へ流れる V 字谷) に、北東から支流が合流する地形
+const W = 140, H = 200, cell = 2, c0 = 50, rj = 120;
+const S = 0.12, St = 0.15, k = 0.5;
+const floorMain = (r) => 100 + S * (H - 1 - r) * cell;
+const ctx = terrain(W, H, cell, (r, c) => {
+  const zm = floorMain(r) + k * Math.abs(c - c0) * cell;
+  const s = ((r - rj) * -0.6 + (c - c0) * 0.8) * cell;   // 合流点から支流をさかのぼる向きの距離
+  const d = Math.abs((r - rj) * 0.8 + (c - c0) * 0.6) * cell; // 支流の谷の線からの距離
+  const zt = s > 0 ? floorMain(rj) + St * s + k * d : Infinity;
+  return Math.min(zm, zt);
+}, 4000);
+const dam = 170 * W + c0;
+const res = evalDam(ctx, dam, { height: 8 });
+const src = catchmentSources(ctx, dam, { roots: res.axisCells }); // 0次谷は標準 (図-6 どおり)
+const rel = (a, b) => Math.abs(a - b) / Math.max(1, Math.abs(b));
+const sumSeg = (s, t) => { let v = 0; for (let q = 0; q < s.cells.length; q++) if (s.kind[q] === t) v += s.seg[q]; return v; };
+
+test('出どころの場所: 種類ごとの長さの合計が L_dy11・0次谷の谷筋・最上端〜分水嶺と同じ (3 通りの数え方)', () => {
+  for (const zeroMode of ['head', 'branch', 'all']) {
+    const s = catchmentSources(ctx, dam, { zeroArea: 1000, zeroMode, roots: res.axisCells });
+    assert.ok(s.L11 > 0 && s.L12head > 0, zeroMode);
+    assert.ok(rel(sumSeg(s, 1), s.L11) < 1e-9, `${zeroMode} 渓床 ${sumSeg(s, 1)} vs ${s.L11}`);
+    assert.ok(rel(sumSeg(s, 2), s.L12valley) < 1e-9, `${zeroMode} 0次谷の谷筋 ${sumSeg(s, 2)} vs ${s.L12valley}`);
+    assert.ok(rel(sumSeg(s, 3), s.L12head) < 1e-5, `${zeroMode} 最上端〜分水嶺 ${sumSeg(s, 3)} vs ${s.L12head}`);
+  }
+  assert.equal(src.zeroMode, 'head');
+});
+
+test('0次谷 (図-6): 渓流の上のはしごとに、いちばん遠い分水嶺までの 1 本だけを数える', () => {
+  const heads = channelHeads(ctx, src);
+  assert.ok(heads.length >= 2, `上のはし ${heads.length}`);
+  const expect = heads.reduce((a, h) => a + longestUp(ctx, h), 0);
+  assert.equal(src.L12valley, 0);
+  assert.equal(src.zeroHeads, heads.length);
+  assert.ok(rel(src.L12, expect) < 1e-5, `${src.L12} vs ${expect}`);
+  const br = catchmentSources(ctx, dam, { zeroArea: 1000, zeroMode: 'branch', roots: res.axisCells });
+  const all = catchmentSources(ctx, dam, { zeroArea: 1000, zeroMode: 'all', roots: res.axisCells });
+  // 'branch' の谷筋は 'all' の谷筋の一部なので、'all' より長くならない (小数の誤差 1e-6 まで)。
+  // 'branch' は上のはしに谷筋が入ると上のはしからの最長の道を数えないので、'head' より短いこともある (順番は決めない)
+  assert.ok(br.L12 <= all.L12 * (1 + 1e-6), `${br.L12} ${all.L12}`);
+  assert.ok(br.L12valley > 0 && all.L12valley >= br.L12valley, `${br.L12valley} ${all.L12valley}`);
+});
+
+test('堤軸のセル (root) どうし・root から集水域へ流れ込んでも、前の計算の値に左右されない (上流から順に計算する)', () => {
+  const heads = channelHeads(ctx, src);
+  assert.ok(heads.length >= 2, `上のはし ${heads.length}`);
+  const upDonor = (c) => {
+    let b = -1, bv = -1;
+    for (let q = ctx.donorStart[c]; q < ctx.donorStart[c + 1]; q++) {
+      const d = ctx.donors[q]; if (ctx.isCh[d]) continue;
+      const v = longestUp(ctx, d) + stepLen(ctx, d, c); if (v > bv) { bv = v; b = d; }
+    }
+    return b;
+  };
+  const [h1, h2] = heads;
+  const p1 = upDonor(h1);                   // p1 → h1: root どうし (流れ込む側 p1 を先に並べる)
+  const x2 = upDonor(h2), p2 = upDonor(x2); // p2 → x2 (root でない) → h2: root から集水域へ
+  assert.ok(p1 >= 0 && x2 >= 0 && p2 >= 0);
+  const roots = [...res.axisCells, p1, h1, p2];
+  for (const fill of [0, 12345, -777]) {
+    if (ctx.srcUp) ctx.srcUp.fill(fill);
+    const s = catchmentSources(ctx, dam, { roots });
+    // 集水域は同じなので、0次谷の長さも同じ
+    assert.ok(rel(s.L12, src.L12) < 1e-6, `前の値 ${fill}: L12 ${s.L12} vs ${src.L12}`);
+    assert.ok(rel(sumSeg(s, 3), s.L12head) < 1e-5, `前の値 ${fill}: 線の合計 ${sumSeg(s, 3)} vs ${s.L12head}`);
+  }
+});
+
+test('0次谷 (図-6): 平らで長い斜面の平行な流れ筋は 0次谷に数えない (以前の数え方は斜面のしま模様を数えていた)', () => {
+  // 平らな斜面が 300 m ずつ続く V 字谷 (5 m メッシュ)。D8 の平行な流れ筋は、0次谷とみなす集水面積 1,000 m² を超える
+  const Wv = 121, Hv = 200, cv = 5, mid = 60;
+  const v = terrain(Wv, Hv, cv, (r, c) => 50 + 0.1 * (Hv - 1 - r) * cv + 0.4 * Math.abs(c - mid) * cv, 20000);
+  const damV = 190 * Wv + mid;
+  const rv = evalDam(v, damV, { height: 6 });
+  const head = catchmentSources(v, damV, { roots: rv.axisCells });
+  const all = catchmentSources(v, damV, { zeroArea: 1000, zeroMode: 'all', roots: rv.axisCells });
+  const heads = channelHeads(v, head);
+  assert.equal(heads.length, 1, '渓流は谷の線 1 本');
+  // 図-6: 渓流の上のはしから、流域のいちばん遠い分水嶺までの 1 本 (ここでは横の尾根のかど)
+  const h = heads[0];
+  assert.ok(rel(head.L12, longestUp(v, h)) < 1e-6, `L12 ${head.L12} vs ${longestUp(v, h)}`);
+  assert.equal(head.zeroHeads, 1);
+  // 印を付けた 0次谷のセルは、上のはしから上流へつながる 1 本の道
+  let n3 = 0; for (const t of head.kind) if (t === 3) n3++;
+  assert.ok(n3 > 0 && n3 <= head.L12 / v.cell + 1, `0次谷のセル ${n3}`);
+  // 以前の数え方は、斜面の平行な流れ筋をたくさん数えて何倍にもなる
+  assert.ok(all.L12 > head.L12 * 5, `以前 ${all.L12} / 図-6 ${head.L12}`);
+  console.log(`平らな斜面の V 字谷: 図-6 ${head.L12.toFixed(0)} m / 以前 ${all.L12.toFixed(0)} m`);
+});
+
+test('出どころの量: 場所ごとの量を足すと 流出土砂量の式の V_dy11・V_dy12 と同じ (入力の幅・LP 推定・調査値)', () => {
+  const o1 = outflowVolume(src, res.i0, { bedWidth: 4, bedDepth: 1.5, zeroWidth: 2, zeroDepth: 0.5 });
+  const s1 = sourceShares(ctx, src, o1);
+  assert.ok(rel(s1.Vbed, o1.Vbed) < 1e-9 && rel(s1.Vzero, o1.Vslide) < 1e-5, `${s1.Vbed}/${o1.Vbed} ${s1.Vzero}/${o1.Vslide}`);
+  assert.ok(rel(s1.total, o1.Vmovable) < 1e-5);
+  const o2 = outflowVolume(src, res.i0, { bdMode: 'dem' });
+  const s2 = sourceShares(ctx, src, o2);
+  assert.ok(rel(s2.Vbed, o2.Vbed) < 1e-6, `LP 推定 ${s2.Vbed} vs ${o2.Vbed}`);
+  // 調査値の崩壊土砂量は場所が分からないので、場所ごとの量には入れない
+  const o3 = outflowVolume(src, res.i0, { slideMode: 'survey', slideSurvey: 5000 });
+  const s3 = sourceShares(ctx, src, o3);
+  assert.equal(s3.Vzero, 0);
+  assert.ok(rel(s3.total, o3.Vbed) < 1e-9);
+});
+
+test('谷ごとの割合: 本川と支流に分かれ、合計は 100%。支流のラベルは支流の上にある', () => {
+  const o = outflowVolume(src, res.i0, {});
+  const sh = sourceShares(ctx, src, o);
+  const main = sh.branches.find((b) => b.name === '本川');
+  const trib = sh.branches.find((b) => b.name === '支流 1');
+  assert.ok(main && trib, sh.branches.map((b) => b.name).join(','));
+  assert.ok(trib.share > 0.15, `支流の割合 ${trib.share}`);
+  const sum = sh.branches.reduce((a, b) => a + b.share, 0) + sh.restShare;
+  assert.ok(Math.abs(sum - 1) < 1e-9, `合計 ${sum}`);
+  // 支流は北東 (列が大きく、行が合流点より上流) にある
+  const tc = trib.label % W, tr = (trib.label / W) | 0;
+  assert.ok(tc > c0 + 5 && tr < rj, `支流のラベル (${tr}, ${tc})`);
+  // 本川のラベルは本川の谷の線の上
+  assert.ok(Math.abs((main.label % W) - c0) <= 1, `本川のラベルの列 ${main.label % W}`);
+});
+
+test('谷ごとのラベル: 幹をさかのぼっても、堤軸のセルを越えてほかの谷に入らない', () => {
+  const sh0 = sourceShares(ctx, src, outflowVolume(src, res.i0, {}));
+  const trib = sh0.branches.find((b) => b.name === '支流 1');
+  // 支流の合流点から 10 セル上の渓流のセルを堤軸のセルに加える (曲がって堤軸に戻る谷と同じ形)。
+  // その上は別の谷になり、下の 10 セルの谷のラベルは、そのセルを越えて上の谷に付いてはいけない
+  let r = trib.mouth;
+  for (let g = 0; g < 10; g++) r = mainDonor(ctx, r);
+  const s = catchmentSources(ctx, dam, { roots: [...res.axisCells, r] });
+  const sh = sourceShares(ctx, s, outflowVolume(s, res.i0, {}), { minShare: 0, maxBranches: 100 });
+  const pos = new Map(); s.cells.forEach((c, k) => pos.set(c, k));
+  const low = sh.branches.find((b) => b.mouth === trib.mouth);
+  assert.ok(low, '支流の下の部分');
+  for (const b of sh.branches) assert.equal(sh.branch[pos.get(b.label)], b.id, `${b.name} のラベルがほかの谷にある`);
+  assert.ok(low.stemLength <= 10 * cell * Math.SQRT2 + 1e-9, `下の部分の幹 ${low.stemLength} m`);
+});
+
+test('出どころのどの場所からも、流れに沿って下ると堰堤 (堤軸) に着く (再生のつぶが迷わない)', () => {
+  const roots = new Set(Array.from(src.cells.subarray(0, src.nRoot)));
+  let n = 0;
+  for (let q = 0; q < src.cells.length; q++) {
+    if (!src.kind[q]) continue;
+    let c = src.cells[q], g = 0;
+    while (!roots.has(c) && c >= 0 && g++ < ctx.n) c = ctx.rec[c];
+    assert.ok(roots.has(c), `セル ${src.cells[q]} が堰堤に着かない`);
+    n++;
+  }
+  assert.ok(n > 50);
+});
+
+test('堰堤から流れを下った先にある堤軸のセルは出発点にしない (曲がった谷で堤軸が同じ川をもう一度横切る形)', () => {
+  // 堰堤の 5 セル下流の川のセルを、堤軸のセルとして渡す。その間の区間が集水域・渓床長に入ってはいけない
+  let down = dam;
+  for (let g = 0; g < 5; g++) down = ctx.rec[down];
+  const s = catchmentSources(ctx, dam, { roots: [...res.axisCells, down] });
+  assert.equal(s.cells.length, src.cells.length);
+  assert.ok(rel(s.L11, src.L11) < 1e-9, `L11 ${s.L11} vs ${src.L11}`);
+  assert.ok(rel(s.L12, src.L12) < 1e-6);
+});

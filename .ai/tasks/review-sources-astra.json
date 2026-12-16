@@ -1,0 +1,39 @@
+{
+ "external_dependency": false,
+ "important": true,
+ "work_type": "code_review",
+ "workflow": {
+  "mode": "normal"
+ },
+ "role": "reviewer",
+ "class": "STRONG",
+ "target": "D:/DamSight の未コミット作業ツリー: web/js/core.js (catchmentSources, sourceShares, OUTFLOW_DEFAULTS), web/js/app.js (大雨のスライダー、土砂の出どころの地図・線・ラベル、再生のつぶ、stageOf/progText、まとめて計算の表示), web/index.html, web/css/app.css, tests/sources.test.mjs, tests/test_synthetic.py",
+ "change": "HEAD ff89a5a からの変更を独立にレビューする (読み取りのみ)。差分は work/review_sources2.diff、tests/sources.test.mjs は未追跡なので直接読む。内容: (a) 0次谷の長さ L_dy12 を指針 (国総研資料第904号 p.17-18 式(4)・図-6) どおり、渓流の上のはしごとに分水嶺までの最長 1 本で数える zeroMode 'head' を既定にした (以前の 'all' は平らな斜面の平行な流れ筋まで数えていた)。(b) セルごとの種類 kind・長さ seg と sourceShares (出どころの量と本川・支流ごとの割合。合計は Vbed・Vslide と一致するはず)。(c) catchmentSources は堤軸のセル (roots) も出発点にし、上流から順の並びで up[] を計算する。(d) 画面: 大雨 (24時間) のスライダー、出どころの地図・線・割合ラベル、再生中に上流から流れてくるつぶ (THREE.Points)、まとめて計算のときの表示。確認してほしいこと: 計算の正しさ (合計の一致、図-6 の読み方、根の扱い、曲がった谷・広い谷底・複数の root)、キャッシュが古くなる・例外・three.js の後片付け漏れ、大きい集水域での速さ、テストが本当に確かめているか。確認方法: 読む + `python -m pytest tests/test_synthetic.py -q` + `node --test tests/sources.test.mjs`。実データ web/data/asama_sw は読んでよい (書かない)。確認用のスクリプトは work/rv3/ の下だけに作ってよい。",
+ "constraints": "自分のレポートファイルと work/rv3/ 以外は編集しない。コミット・push・依存の追加・生成・GPU 使用をしない。\\\\qnap5 のデータに触らない。外部サービスへコードやデータを送らない。",
+ "approval": {
+  "at": "2026-12-16",
+  "user_words": "資料はないのでそれで進めて、グロックとアストラでレビューして",
+  "models": [
+   {
+    "agent": "cursor",
+    "model": "grok-4.7-high",
+    "origin": "xai"
+   },
+   {
+    "agent": "codex",
+    "model": "gpt-6-astra",
+    "origin": "openai",
+    "effort": "medium"
+   }
+  ],
+  "upgrade_approved": true
+ },
+ "lead": {
+  "agent": "claude",
+  "model": "claude-opus-5-5",
+  "origin": "anthropic"
+ },
+ "title": "DamSight 土砂の出どころ・大雨・0次谷 (図-6) のレビュー (gpt-6-astra)",
+ "acceptance": "指摘を重要度 (重大/中/軽微) 付きで、ファイル:行、何が起きるか (具体的な入力→誤った結果)、直し方の案 を日本語で列挙。指摘がない観点は『問題なし』と明記。推測と確認済みを区別する。レポートを .ai/reports/review-sources-astra.md に Markdown で書き、worker_done でも要約を返す。",
+ "ownership": "読み取り専用。書いてよいのは .ai/reports/review-sources-astra.md と work/rv3/ だけ。"
+}
