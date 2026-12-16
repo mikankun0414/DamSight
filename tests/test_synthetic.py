@@ -34,3 +34,13 @@ def test_variety_js():
 def test_sources_js():
     """土砂の出どころ (場所ごと・谷ごとの量が流出土砂量の式と合う)"""
     run_js('sources.test.mjs')
+
+
+def test_protect_js():
+    """家を守れる場所の探索"""
+    run_js('protect.test.mjs')
+
+
+def test_wing_js():
+    """袖まで積もったときの量 (参考)"""
+    run_js('wing.test.mjs')

@@ -59,6 +59,20 @@ table.cmp tr { cursor: pointer; }
 .pin.src { background: rgba(120, 52, 14, .88); font-weight: normal; font-size: 11.5px; pointer-events: none; cursor: default; }
 .pin.src b { font-weight: bold; }
 .pin.zc { background: rgba(60, 45, 0, .82); color: #ffe27a; font-size: 11px; padding: 1px 6px; border: 1px dashed #ffe27a; }
+.pin.home { background: #1d7a3e; }
+.pin.slide { background: #7a1d1d; }
+.pin.home, .pin.slide { pointer-events: none; cursor: default; }
+.pin.prot { background: #1d7a3e; outline: 2px solid #fff; }
+#protect h2 i.q { vertical-align: 2px; }
+#protect .btns { margin-top: 6px; }
+#protect button.on { background: #1d7a3e; border-color: #1d7a3e; color: #fff; }
+#protect .help { margin: 6px 0 2px; }
+.prot-base { font-size: 12px; margin: 6px 0 4px; }
+.prot-card { display: flex; gap: 8px; align-items: flex-start; width: 100%; text-align: left; margin-top: 5px; padding: 6px 8px; font-size: 12px; }
+.prot-card i { flex: none; font-style: normal; font-weight: bold; color: #fff; background: #1d7a3e; border-radius: 50%; width: 20px; height: 20px; display: grid; place-items: center; }
+.prot-card b { font-size: 15px; color: #8a3a10; font-variant-numeric: tabular-nums; }
+.prot-card small { display: block; margin-top: 2px; color: #5b6b76; font-size: 11px; }
+.prot-verdict { font-size: 12px; line-height: 1.5; margin: 8px 0 4px; }
 .pin.zc.on { background: #e0a800; color: #222; border: 1px solid #fff; }
 #zcBox { margin-top: 8px; padding-top: 6px; border-top: 1px dotted #d8dee3; }
 #zcBox .note { margin: 4px 0; font-size: 12px; color: #445; }
@@ -76,6 +90,15 @@ table.cmp tr { cursor: pointer; }
 table.kv td i { display: inline-block; width: 11px; height: 11px; margin-right: 4px; vertical-align: -1px; border: 1px solid rgba(0,0,0,.2); }
 
 .big div.out b { color: #8a3a10; }
+/* 計画と「袖まで積もったら」を並べるときの 2 列 */
+.big [hidden] { display: none !important; }
+.big.two div:not(.note) { display: grid; grid-template-columns: 1fr 88px 88px; gap: 0 4px; align-items: center; }
+.big.two b { font-size: 14px; text-align: right; white-space: nowrap; }
+.big.two #rOut { grid-column: 2 / 4; }
+.big.two b.wing { opacity: .78; }
+.big div.cols { background: none; border: 0; padding: 0 9px; }
+.big .cols em { font-style: normal; font-size: 11px; color: #12456e; text-align: right; line-height: 1.25; }
+.big .cols small { display: block; font-size: 10px; color: #6a7983; }
 .fillbar { position: relative; height: 18px; background: #e7edf1; border-radius: 9px; overflow: hidden; margin: 4px 0 8px; }
 .fillbar div { position: absolute; left: 0; top: 0; bottom: 0; background: linear-gradient(90deg,#e8b04a,#b8641e); }
 .fillbar span { position: absolute; inset: 0; text-align: center; font-size: 11px; line-height: 18px; color: #1d2a33; font-weight: bold; }

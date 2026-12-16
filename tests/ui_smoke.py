@@ -75,6 +75,25 @@ with sync_playwright() as p:
     assert T['partial']['type'] == 'partial' and T['slit']['type'] == 'open' and T['open']['meshes'] == 2
     assert T['closed']['V'] <= T['partial']['V'] <= T['open']['V']
     assert ty['wingVdam'] > ty['noWingVdam']
+    # 袖まで積もったときの量: 計画の列の右に、ためられる量と下流へ出る量が並ぶ。水通しの深さ 0 では出ない
+    wg = pg.evaluate('''async () => { const D = window.DamSight;
+      const frame = () => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+      const $ = (id) => document.getElementById(id), shown = (id) => $(id).offsetParent !== null;
+      const read = () => { const d = D.S.active; return { wing: d.wing, plan: d.result.Vtrap, inflow: d.flow.inflow,
+        V: shown('rVW') ? $('rVW').textContent : null, pass: shown('rPassW') ? $('rPassW').textContent : null, head: shown('rCols') }; };
+      const on = read();
+      const nd = $('pNd');
+      nd.value = 0; nd.dispatchEvent(new Event('input')); await frame(); const off = read();
+      nd.value = 2; nd.dispatchEvent(new Event('input')); await frame();
+      return { on, off }; }''')
+    print('wing', wg)
+    on = wg['on']
+    assert on['wing'] and on['wing']['problem'] is None, wg
+    num = lambda t: int(t.replace(',', '').split()[0])
+    assert on['head'] and on['wing']['V'] > on['plan']
+    assert abs(num(on['V']) - on['wing']['V']) <= 1
+    assert abs(num(on['pass']) - max(0, on['inflow'] - on['wing']['V'])) <= 1
+    assert wg['off']['wing'] is None and not wg['off']['head'] and wg['off']['V'] is None and wg['off']['pass'] is None
     # 残した堰堤もまとめて計算: 上流の堰堤でとめた分が下流に来る量から引かれる
     pl = pg.evaluate('''() => { const D = window.DamSight, S = D.S, c = S.ctx;
       const cb = document.getElementById('planOn'); cb.checked = true; cb.dispatchEvent(new Event('change'));
@@ -86,6 +105,28 @@ with sync_playwright() as p:
     for d in pl['r']:
         assert abs(d['inflow'] - max(0, d['out'] - d['up'])) < 1e-6
     assert pl['plan'] is None and '計画全体' in pl['txt']
+    # 家を守れる場所: 家を指す → 探す → 1 位を押すとそこに置かれ、結果欄と同じ数字になる → 条件を変えると消える
+    assert pg.evaluate('document.getElementById("bProtect").disabled'), '家を指す前は探せない'
+    pr = pg.evaluate('''async () => { const D = window.DamSight, S = D.S, c = S.ctx;
+      let home = S.dams[0].idx; for (let k = 0; k < 60 && c.rec[home] >= 0; k++) home = c.rec[home];
+      D.setPoint('home', home);
+      const ready = !document.getElementById('bProtect').disabled;
+      const t0 = performance.now(); await D.runProtect(); const sec = (performance.now() - t0) / 1000;
+      const p = S.prot, cards = [...document.querySelectorAll('#protOut .prot-card')];
+      const out = { ready, sec, error: p.error, base: p.base, n: p.best.length, cards: cards.length, text: document.getElementById('protOut').innerText };
+      if (cards.length) { cards[0].click(); const d = S.active, b = p.best[0];
+        out.placed = d.idx === b.dam; out.sameIn = Math.abs(d.flow.inflow - b.inflow); out.sameV = Math.abs(d.result.Vtrap - b.Vtrap);
+        out.kept = !!S.prot; }
+      const h = document.getElementById('pH'), h0 = h.value; h.value = 7; h.dispatchEvent(new Event('input'));
+      await new Promise((ok) => setTimeout(ok, 400));
+      out.afterChange = { prot: S.prot === null, cards: document.querySelectorAll('#protOut .prot-card').length };
+      h.value = h0; h.dispatchEvent(new Event('input')); await new Promise((ok) => setTimeout(ok, 400));
+      return out; }''')
+    print('protect', pr)
+    assert pr['ready'] and pr['error'] is None and pr['n'] > 0 and pr['cards'] == pr['n'], pr
+    assert pr['placed'] and pr['sameIn'] < 1 and pr['sameV'] < 1 and pr['kept'], pr
+    assert '何もしなければ' in pr['text'] and '家へ' in pr['text']
+    assert pr['afterChange'] == {'prot': True, 'cards': 0}, pr
     # おかしな入力: 計算を止め、CSV を押せなくする
     pg.evaluate("document.querySelectorAll('details').forEach(d => d.open = true)")
     pg.fill('#oRain', '-5'); time.sleep(0.3)

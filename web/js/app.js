@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 import {
-  makeContext, setChannelThreshold, evalDam, snapToChannel, channelProfile, mainDonor, heightLimit,
+  makeContext, setChannelThreshold, evalDam, wingFill, searchProtect, snapToChannel, channelProfile, mainDonor, heightLimit,
   scanChannel, pickBest, usableResult, catchmentSources, sourceShares, flowPathTo, SOURCE_CLASSES, sectionName,
   outflowVolume, fillTable, fillParam, fillSurface, validateDamParams, validateOutflow,
   damWall, routePlan, sampleZ, DEFAULTS, OUTFLOW_DEFAULTS, zeroCandidates, withZeroLines, rasterLine,
@@ -27,6 +27,11 @@ const LEAD = 0.18; // 各段階のはじめのうち、土砂が出どころか�
 const LAYERS = {
   ortho: { label: '航空写真', file: 'ortho.jpg' },
   hillshade: { label: '陰影', file: 'hillshade.png' },
+  diff: {
+    label: '削れた / たまった', file: 'diff.png',
+    legend: [['#a50f15', '5 m 以上 削れた'], ['#e0543a', '2〜5 m 削れた'], ['#f4a582', '0.5〜2 m 削れた'], ['#9ecae1', '0.5〜2 m たまった'], ['#4292c6', '2〜5 m たまった'], ['#08519c', '5 m 以上 たまった']],
+    note: '災害の後の測量 − 前の測量です (計算には使いません)。暗い所は後の測量が無い範囲。工事や建物の変化にも色が付きます。',
+  },
   slope: {
     label: '勾配区分', file: 'slope.png',
     legend: [['#bfd9f2', '2°未満 掃流区間'], ['#8ccc73', '2〜10° 堆積区間'], ['#cce066', '10〜15° 流下区間'], ['#facc4d', '15〜20° 発生・流下区間'], ['#f28c40', '20〜30° 発生区間'], ['#d94033', '30°以上 急斜面']],
@@ -46,6 +51,8 @@ const S = {
   // 足した 0次谷 (地図の上の場所。どの堰堤の計算にも、その集水域に入る分だけ入る)。
   // [{ kind: 'cand' (候補。id = 出口のセル) | 'draw' (引いた線), id, cells }]。zVer は変えるたびに 1 増やす
   zLines: [], zVer: 0,
+  // 家を守れる場所の探索: home = 家に近い渓流のセル、slide = 崩れそうな所のセル、prot = 結果
+  home: -1, slide: -1, pickMode: null, prot: null, protGen: 0, protBusy: false, protMsg: '',
 };
 
 // ------------------------------------------------------------------ 3D 基本
@@ -108,7 +115,7 @@ async function loadDataset(name) {
   const [z, rec, acc] = await Promise.all([bin('z.f32', Float32Array), bin('rec.i32', Int32Array), bin('acc.f32', Float32Array)]);
   // 計算ではデータの無いセル (NaN) をそのまま扱う (範囲の端として印が付く)。表示用だけ埋めた写しを作る
   const zd = Float32Array.from(z, (v) => (v === v ? v : meta.zmin));
-  if (S.ctx) clearDams(); S.zLines = []; S.zVer++;
+  if (S.ctx) { clearDams(); clearProtect(); } S.zLines = []; S.zVer++;
   S.meta = meta; S.ds = name; S.zd = zd;
   S.ctx = makeContext(meta, z, rec, acc);
   for (const t of Object.values(S.textures)) t.dispose();
@@ -497,6 +504,7 @@ function recompute(d) {
   const barriers = S.series ? S.dams.filter((x) => x !== d && x.wall).map((x) => x.wall) : null;
   const p = { ...d.params, barriers };
   d.result = evalDam(S.ctx, d.idx, p);
+  d.wing = wingFill(S.ctx, d.idx, p, d.result);
   d.out = outflowVolume(getSources(d), d.result.i0, d.outParams);
   d.table = fillTable(S.ctx, d.idx, p, 24, 'debris');
   // 不透過型・部分透過型 (除石なし): ふだんの土砂が先にたまる。その表も作る
@@ -1158,7 +1166,24 @@ function lowerToLimit(h) {
   onParam(true);
 }
 
+/** 参考: 袖まで積もったときの量を、計画の右に並べる (V = この堰堤に来る量) */
+function renderWing(d, V) {
+  const w = d.wing, ok = !!w && w.V !== null;
+  $('rBig').classList.toggle('two', ok);
+  for (const id of ['rCols', 'rVW', 'rPassW']) $(id).hidden = !ok;
+  $('rWingNote').hidden = !w;
+  if (!w) return;
+  if (ok) {
+    $('rVW').textContent = fmtV(w.V) + (w.truncated ? '⚠' : '');
+    $('rPassW').textContent = d.out.error ? '—' : fmtV(Math.max(0, V - w.V));
+    $('rWingNote').textContent = `「袖まで」は、土砂が水通しを越えて、袖の上端 (水通し + ${fmt(w.rise, 1)} m) まで同じ傾きで積もった場合です。うまくいったときの目安で、指針の計画の量ではありません。`;
+  } else {
+    $('rWingNote').textContent = `袖まで積もったときの量は、この地点では出せません (${w.problem === 'cross' ? '堤体がとなりの谷をまたぐため' : '袖の高さまで谷が閉じないため'})。`;
+  }
+}
+
 function renderPanel() {
+  renderProtect();
   const d = S.active;
   $('resultBody').hidden = !d;
   // 入力がおかしいあいだは、前の結果をうすく表示する (計算し直していないので)
@@ -1239,6 +1264,7 @@ function renderPanel() {
     $('rOut').textContent = o.error ? '—' : fmtV(V);
     $('rCap').textContent = fmtV(cap) + (V > 0 ? ` (${fmt(100 * cap / V)}%)` : '');
     $('rPass').textContent = fmtV(pass);
+    renderWing(d, V);
     $('rOutNote').hidden = !(S.series && f.upCaptured > 0);
     $('rOutNote').textContent = S.series && f.upCaptured > 0 ? `この地点の流出土砂量 ${fmtV(outV(d))} から、上流の堰堤でとめる ${fmtV(f.upCaptured)} を引いた量` : '';
     const fillPct = r.Vtrap > 0 ? Math.min(100, 100 * V / r.Vtrap) : 0;
@@ -1361,7 +1387,7 @@ function exportCSV() {
   const rows = [['id', 'kept', 'type', 'look', 'removal', 'perm_height_m', 'notch_width_m', 'notch_depth_m', 'east_m', 'north_m', 'bed_z', 'H', 'ratio', 'normal_ratio', 'i0', 'idep', 'inorm', 'section',
     'Vtrap_m3', 'capture_m3', 'deposit_m3', 'Vnormal_m3', 'Vdam_m3', 'efficiency', 'length_m', 'area_m2', 'crest_len_m', 'dam_len_m', 'catchment_km2', 'channel_thr_km2',
     'truncated', 'open', 'edge', 'not_closed',
-    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'L12_added_m', 'slope_on', 'slope_target', 'slope_ratio', 'slope_depth_m', 'slope_out', 'slope_area_m2', 'Vslope_m3', 'Bd_m', 'bd_mode', 'plan', 'Vinflow_m3', 'Vupstream_captured_m3', 'Vcaptured_m3', 'Vpass_m3']];
+    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'L12_added_m', 'slope_on', 'slope_target', 'slope_ratio', 'slope_depth_m', 'slope_out', 'slope_area_m2', 'Vslope_m3', 'Bd_m', 'bd_mode', 'plan', 'Vinflow_m3', 'Vupstream_captured_m3', 'Vcaptured_m3', 'Vpass_m3', 'Vwing_m3', 'Vpass_wing_m3']];
   for (const d of S.dams) {
     if (!d.result) continue;
     const r = d.result, o = d.out, [x, y] = toXY(d.idx), ok = !o.error, f = d.flow || {};
@@ -1374,7 +1400,8 @@ function exportCSV() {
       ok ? o.V.toFixed(0) : '', ok ? o.Vmovable.toFixed(0) : '', ok ? o.Vcarry.toFixed(0) : '', ok ? o.L11.toFixed(0) : '', ok ? o.L12.toFixed(0) : '', ok ? (getSources(d).L12added || 0).toFixed(0) : '',
       ...(() => { const u = ok && o.o.slopeOn && !o.slopeIgnored; return [u ? 1 : 0, u ? o.o.slopeTarget : '', u ? o.o.slopeRatio : '', u ? o.o.slopeDepth : '', u ? o.o.slopeOut : '']; })(), ok ? o.slopeArea.toFixed(0) : '', ok ? o.Vslope.toFixed(0) : '',
       ok ? o.Bd.toFixed(2) : '', d.outParams.bdMode, S.series ? 1 : 0,
-      ok ? f.inflow.toFixed(0) : '', ok ? f.upCaptured.toFixed(0) : '', ok ? f.captured.toFixed(0) : '', ok ? f.passed.toFixed(0) : '']);
+      ok ? f.inflow.toFixed(0) : '', ok ? f.upCaptured.toFixed(0) : '', ok ? f.captured.toFixed(0) : '', ok ? f.passed.toFixed(0) : '',
+      ...(() => { const v = d.wing ? d.wing.V : null; return [v !== null ? v.toFixed(0) : '', v !== null && ok ? Math.max(0, f.inflow - v).toFixed(0) : '']; })()]);
   }
   const blob = new Blob(['﻿' + rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
@@ -1477,12 +1504,125 @@ function drawChart() {
   };
 }
 
+// ------------------------------------------------------------------ 家を守れる場所
+/** 探索の結果が、いまの条件のものかを見分ける */
+const protKey = () => JSON.stringify([params(), outParams(), S.zVer, S.ctx.chThreshold, S.ds, S.home, S.slide]);
+
+function invalidateProtect(msg = '') {
+  S.protGen++; // 走っている探索は次の区切りでやめる
+  S.protBusy = false; S.prot = null; S.protMsg = msg;
+  renderProtect();
+}
+function clearProtect() {
+  S.home = -1; S.slide = -1; S.pickMode = null;
+  invalidateProtect();
+}
+function setPickMode(kind) {
+  endDraw(false);
+  S.pickMode = S.pickMode === kind ? null : kind;
+  renderProtect();
+}
+/** 家 (kind 'home') か、崩れそうな所 (kind 'slide') を、セル i にする */
+function setPoint(kind, i) {
+  if (kind === 'home') {
+    const j = snapToChannel(S.ctx, i, 60);
+    if (j < 0) { S.protMsg = 'そこから 60 m 以内に渓流 (青い線) がありません。家の近くの青い線のあたりを指してください。'; renderProtect(); return; }
+    S.home = j;
+  } else S.slide = i;
+  S.pickMode = null;
+  invalidateProtect();
+}
+
+/** 地点 dam の出どころ。堰堤を置いたときの getSources と同じ数え方 (home のときは r = null) */
+function protSources(dam, r) {
+  const op = { ...OUTFLOW_DEFAULTS, ...outParams() };
+  const base = catchmentSources(S.ctx, dam, { zeroArea: op.zeroArea, zeroMode: op.zeroMode || 'head', roots: r ? r.axisCells : [] });
+  const lines = zeroLinesOf();
+  return lines.length ? withZeroLines(S.ctx, base, lines) : base;
+}
+
+async function runProtect() {
+  if (S.home < 0 || !checkForm()) return;
+  const gen = ++S.protGen, ctx = S.ctx, key = protKey(), p = params(), o = outParams();
+  const stale = () => gen !== S.protGen || ctx !== S.ctx || key !== protKey();
+  S.pickMode = null; S.prot = null; S.protBusy = true; S.protMsg = '計算中…';
+  renderProtect();
+  try {
+    const res = await searchProtect(ctx, S.home, {
+      dam: p, out: o, slideAt: S.slide, sourcesFor: protSources, isCancelled: stale,
+      onProgress: (k, n) => { if (gen === S.protGen) { S.protMsg = `計算中… ${Math.round(100 * k / n)}% (1 分ほどかかることがあります)`; renderProtect(); } },
+    });
+    if (gen !== S.protGen) return;
+    if (!res || stale()) { S.protMsg = '条件が変わったので、やめました。もう一度探してください。'; return; }
+    S.prot = { ...res, key, params: p, rain: o.rain24 };
+    S.protMsg = '';
+  } catch (e) {
+    if (gen === S.protGen) S.protMsg = '計算できませんでした: ' + e.message;
+    console.error(e);
+  } finally {
+    if (gen === S.protGen) { S.protBusy = false; renderProtect(); }
+  }
+}
+
+function goProt(b) {
+  placeDam(b.dam);
+  const p = cellXYZ(b.dam, 0); p.y *= world.scale.y;
+  controls.target.copy(p);
+  camera.position.set(p.x + 180, p.y + 230, p.z + 200);
+  controls.update();
+}
+
+const PROT_ERRORS = {
+  needSlide: '崩れる量を「調査値」で入れています。その土砂がどこで崩れるかを、「崩れそうな所を指す」で指してください。',
+  slideNotAbove: '指した「崩れそうな所」の土砂は、この家のほうへは流れてきません。家か、崩れそうな所を指し直してください。',
+  outflow: '流出土砂量を計算できません。「流出土砂量の条件」を確かめてください。',
+};
+function protHTML(p) {
+  if (p.error) return `<div class="prot-verdict">${W_(PROT_ERRORS[p.error])}</div>`;
+  if (!p.tried) return `<div class="prot-verdict">${W_('家より上流に、堰堤を置ける渓流がありません。家のいちばん山側を指し直してください。')}</div>`;
+  if (!p.best.length) return `<div class="prot-verdict">${W_(`${fmt(p.tried)} か所を試しましたが、おすすめできる場所がありませんでした (谷が閉じない、ためられない、崩れそうな所より上、など)。高さ H や型式を変えてみてください。`)}</div>`;
+  const pct = (v) => (p.base > 0 ? Math.round(100 * v / p.base) : 0);
+  const left = p.best[0].remain;
+  return `<div class="prot-base">何もしなければ、家へ <b>${fmtV(p.base)}</b></div>`
+    + p.best.map((b, k) => `<button type="button" class="prot-card" data-k="${k}"><i>${k + 1}</i><span>家へ <b>${fmtV(b.remain)}</b> (${pct(b.captured)}% 減る)`
+      + `<small>とめる ${fmtV(b.captured)} / コンクリート ${fmtV(b.Vdam)} / 家から ${fmt(b.dist)} m 上流${b.truncated ? ' ⚠ データの端' : ''}</small></span></button>`).join('')
+    + `<div class="prot-verdict">${left < 1 ? '計算の上では、1 位の 1 基で受けきれます。' : `いちばん良い場所でも、<b>1 基では足りません</b> (あと ${fmtV(left)})。堰堤を足す、高くする、元の土砂をどける、などが要ります。`}`
+    + (p.truncated ? ' ' + W_('流域がデータの端で切れているので、量は小さく出ています。') : '') + '</div>'
+    + `<div class="help">${typeName(p.params)}・H ${fmt(p.params.height, 1)} m・雨 ${fmt(p.rain)} mm の堰堤 1 基で、${fmt(p.tried)} か所を試しました。場所を押すと、そこに置きます。家の数、土地、道、地盤は見ていないので、現地で確かめてください。</div>`;
+}
+
+function renderProtect() {
+  if (!S.ctx) return;
+  if (S.prot && S.prot.key !== protKey()) { S.prot = null; S.protMsg = '条件を変えたので、結果を消しました。もう一度探してください。'; }
+  $('bHome').classList.toggle('on', S.pickMode === 'home');
+  $('bSlide').classList.toggle('on', S.pickMode === 'slide');
+  $('bProtect').disabled = S.home < 0 || S.protBusy || !!S.formErrors.length;
+  $('bProtClear').hidden = S.home < 0 && S.slide < 0;
+  let msg = S.protMsg;
+  if (S.pickMode === 'home') msg = '地図で、家のある所 (いちばん山側) をクリックしてください。Esc でやめます。';
+  else if (S.pickMode === 'slide') msg = '地図で、盛り土や崩れそうな斜面をクリックしてください。Esc でやめます。';
+  else if (!msg && !S.prot && S.home >= 0) msg = S.slide >= 0 ? '家と、崩れそうな所を指しました。' : '家を指しました。盛り土など崩れそうな所があれば、それも指せます。';
+  $('protState').textContent = msg;
+  const html = S.prot ? protHTML(S.prot) : '';
+  if ($('protOut').dataset.html !== html) {
+    $('protOut').dataset.html = html; $('protOut').innerHTML = html;
+    for (const b of document.querySelectorAll('#protOut .prot-card')) b.onclick = () => goProt(S.prot.best[+b.dataset.k]);
+  }
+}
+$('bHome').onclick = () => setPickMode('home');
+$('bSlide').onclick = () => setPickMode('slide');
+$('bProtect').onclick = runProtect;
+$('bProtClear').onclick = clearProtect;
+
 // ------------------------------------------------------------------ ラベル (ピン)
 const labelBox = $('labels');
 function updateLabels() {
   const items = [];
   for (const d of S.dams) items.push({ i: d.idx, h: d.result.height + 4, text: `堰堤 ${d.id}`, cls: 'dam' + (d === S.active ? ' active' : ''), dam: d });
   S.best.forEach((b, k) => items.push({ i: b.dam, h: 6, text: `候補 ${k + 1}`, cls: '', best: b }));
+  if (S.home >= 0) items.push({ i: S.home, h: 6, text: '家', cls: 'home' });
+  if (S.slide >= 0) items.push({ i: S.slide, h: 6, text: '崩れそうな所', cls: 'slide' });
+  if (S.prot) S.prot.best.forEach((b, k) => items.push({ i: b.dam, h: 14, text: `守る ${k + 1}`, cls: 'prot', prot: b }));
   // 土砂の出どころ: 谷ごとの割合 (地図に出しているとき・再生で土石流が流れてくるとき)
   if (S.active && srcLabels.length && ((srcOverlay.visible && $('srcMode').value === 'calc') || PT.phase === 'debris')) {
     const upNote = S.series && S.active && S.active.flow && S.active.flow.upCaptured > 0 ? ' (上流の堰堤より上も含む)' : '';
@@ -1511,6 +1651,7 @@ function updateLabels() {
     el.onclick = () => {
       if (it.dam) selectDam(it.dam);
       else if (it.best) placeDam(it.best.dam);
+      else if (it.prot) goProt(it.prot);
       else if (it.zc && S.active && !drawing) toggleCand(it.zc);
     };
   });
@@ -1554,6 +1695,7 @@ function drawPreview() {
 }
 function startDraw() {
   const d = S.active; if (!d || !d.result) return;
+  if (S.pickMode) { S.pickMode = null; renderProtect(); }
   if (!$('srcOn').checked) { $('srcOn').checked = true; }
   $('srcMode').value = 'calc';
   drawing = { pts: [] };
@@ -1592,6 +1734,7 @@ canvas.addEventListener('pointerup', (e) => {
   if (!d || !d.ok || d.id !== e.pointerId || e.button !== 0 || e.shiftKey || e.ctrlKey || e.metaKey) return;
   if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;
   const i = pick(e); if (i < 0) return;
+  if (S.pickMode) { setPoint(S.pickMode, i); return; }
   if (drawing) {
     if (!S.active || !S.active.result) { endDraw(false); return; }
     drawing.pts.push(i); drawPreview(); renderZeroBox(S.active, true); return;
@@ -1729,6 +1872,7 @@ window.addEventListener('keydown', (e) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
   if (drawing && e.key === 'Enter') endDraw(true);
   if (drawing && e.key === 'Escape') endDraw(false);
+  if (S.pickMode && e.key === 'Escape') { S.pickMode = null; renderProtect(); }
   if (e.key === 'ArrowUp' && e.shiftKey) moveActive(+10);
   if (e.key === 'ArrowDown' && e.shiftKey) moveActive(-10);
 });
@@ -1757,7 +1901,7 @@ document.addEventListener('click', (e) => {
   host.after(box); q.classList.add('on');
 }, true);
 window.DamSight = {
-  S, placeDam, selectDam, runScan, setLayer, refresh, camera, controls,
+  S, placeDam, selectDam, runScan, setPoint, runProtect, setLayer, refresh, camera, controls,
   dbg: { centerGround: () => { ray.setFromCamera(center0, camera); const h = terrain && ray.intersectObject(terrain)[0]; return h ? [h.point.x, h.point.y, h.point.z].map(Math.round) : null; },
     patches: () => patches, holeRects, terrain: () => terrain, PT, parts, srcLabels: () => srcLabels, srcLines: () => srcLines, getShares },
 }; // 確認・自動テスト用

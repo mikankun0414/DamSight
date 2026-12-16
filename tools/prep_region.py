@@ -15,6 +15,7 @@
   hillshade.png    陰影図
   slope.png        勾配区分図
   spi.png / twi.png 地形指標
+  diff.png         削れた / たまった (--after に災害後の 1m 標高を渡したときだけ)
 """
 import argparse, glob, heapq, json, os, sys
 import numpy as np
@@ -182,6 +183,24 @@ def build_layers(z, valid, acc, cell, outdir):
     return stats
 
 
+# 前後の標高差の色: (これより大きい変化 m, 削れた, たまった)。app.js の LAYERS.diff の凡例と同じ
+DIFF_STEPS = [(0.5, '#f4a582', '#9ecae1'), (2.0, '#e0543a', '#4292c6'), (5.0, '#a50f15', '#08519c')]
+
+
+def diff_image(before, after, hs):
+    """災害前後の標高差 (後 − 前) を色にする。標高 0 はデータなし。後の測量が無い所は暗くする。"""
+    both = (before != 0) & (after != 0)
+    d = np.where(both, after - before, 0.0)
+    out = np.stack([hs] * 3, -1) * 0.9 + 0.08
+    out[~both] *= 0.6
+    shade = (0.6 + 0.4 * hs)[..., None]
+    for step, cut, fill in DIFF_STEPS:
+        for mask, color in ((d < -step, cut), (d > step, fill)):
+            rgb = np.array([int(color[k:k + 2], 16) for k in (1, 3, 5)]) / 255
+            out = np.where(mask[..., None], rgb * shade, out)
+    return out
+
+
 def write_dataset(outdir, z, valid, cell, origin, crs, extra=None):
     """標高から流れを計算して Web 用ファイルを書く (テストからも使う)。"""
     os.makedirs(outdir, exist_ok=True)
@@ -212,6 +231,7 @@ def main():
     ap.add_argument('--bbox', nargs=4, type=float, required=True)
     ap.add_argument('--dem', required=True)
     ap.add_argument('--ortho')
+    ap.add_argument('--after', help='災害後の標高 (GeoTIFF フォルダ)。前後の差のレイヤーを足す')
     ap.add_argument('--res', type=float, default=2.0)
     ap.add_argument('--ortho-res', type=float, default=1.0)
     ap.add_argument('--crs', default='EPSG:6677')
@@ -246,6 +266,14 @@ def main():
     print('layers ...', flush=True)
     stats = build_layers(np.where(valid, z, np.nanmean(z)), valid, acc, a.res, outdir)
     meta['layers'] = ['ortho', 'hillshade', 'slope', 'spi', 'twi']
+
+    if a.after:
+        print('diff ...', flush=True)
+        post, _ = mosaic(hits(a.after), a.bbox, a.res, 1, Resampling.nearest, np.float32)
+        before = np.where(valid, z, 0)
+        hs = hillshade(np.where(valid, z, np.nanmean(z)), a.res)
+        to_png(diff_image(before, post[0], hs), os.path.join(outdir, 'diff.png'))
+        meta['layers'].insert(1, 'diff')
 
     if a.ortho:
         print('ortho ...', flush=True)

@@ -769,6 +769,26 @@ export function evalDam(ctx, dam, opt = {}) {
 }
 
 /**
+ * 参考: 土砂が水通しを越えて、袖の上端 (水通し天端 + 水通しの深さ) まで計画堆砂勾配の面で積もったときの量。
+ * ためられる量 r.Vtrap に、面を水通し天端から袖の上端へ持ち上げて増える分を足す。指針の計画の量ではない (アプリの決め)。
+ * r = 同じ条件の evalDam の結果。
+ * 返り値: null (袖なし) / { rise: 持ち上げる高さ (m), V: 量 (出せなければ null),
+ *   problem: null | 'open' (谷が閉じない) | 'cross' (となりの谷をまたぐ), truncated: データの端で切れている }
+ */
+export function wingFill(ctx, dam, opt, r) {
+  const p = { ...DEFAULTS, ...opt };
+  const { wing } = notchOf(p);
+  if (!(wing > 0)) return null;
+  const no = (problem) => ({ rise: wing, V: null, problem, truncated: false });
+  if (r.crossing) return no('cross');
+  if (r.open) return no('open');
+  const top = evalDam(ctx, dam, { ...p, height: p.height + wing, notchDepth: 0, damType: 'open', removal: false, keepCells: false });
+  if (top.crossing) return no('cross');
+  if (top.open) return no('open');
+  return { rise: wing, V: r.Vtrap + Math.max(0, top.Vfull - r.Vfull), problem: null, truncated: top.truncated || r.truncated };
+}
+
+/**
  * 土砂がたまる様子 (表示用)。段階 t (0〜1) ごとの体積の表を作り、流入量からその段階を逆算する。
  * どの段階も、土砂は上流から流れてきて、まず谷底を薄い層でおおいながら堰堤へ進み (t = 0〜0.25)、
  * そのあと堰堤の前から下から順に面が上がってたまる (t = 0.25〜1。上流ほど薄く、最後は計画の面)。
@@ -934,6 +954,80 @@ export function pickBest(results, n = 3, minGap = 150, key = 'efficiency', filte
 }
 
 // ------------------------------------------------------------------ 土砂の出どころ
+/**
+ * 地点 from より上流の渓流 (支流も含む) から、堰堤を置いてみる地点を、渓流沿いに every m ごとに選ぶ。
+ * from から minDist m 以内は選ばない。maxSites を超えるときは間隔を広げる。返り値: [{ cell, dist: from からの距離 m }]
+ */
+export function upstreamSites(ctx, from, opt = {}) {
+  const { every = 10, minDist = 30, maxSites = 300 } = opt;
+  const { donorStart, donors, isCh } = ctx;
+  const cells = [from], dist = [0], parent = [-1];
+  for (let h = 0; h < cells.length; h++) {
+    const c = cells[h];
+    for (let k = donorStart[c]; k < donorStart[c + 1]; k++) {
+      const d = donors[k];
+      if (!isCh[d]) continue;
+      cells.push(d); dist.push(dist[h] + stepLen(ctx, c, d)); parent.push(h);
+    }
+  }
+  for (let step = every; ; step *= 1.25) {
+    const slot = (x) => (x < minDist ? -1 : Math.floor((x - minDist) / step));
+    const out = [];
+    for (let k = 1; k < cells.length; k++) if (slot(dist[k]) > slot(dist[parent[k]])) out.push({ cell: cells[k], dist: dist[k] });
+    if (out.length <= maxSites || step > 1e6) return out;
+  }
+}
+
+/**
+ * 守る所 (家など。渓流のセル home) へ来る土砂が、いちばん減る堰堤の位置を探す (アプリの決め)。
+ * home より上流の渓流の各地点に、同じ条件 (dam) の堰堤を 1 基置いてみて
+ *   とめる量 = min(その地点の流出土砂量, ためられる量)、家へ来る量 = base − とめる量
+ * base (堰堤なしで家へ来る量) は、家の地点の流出土砂量と、試した地点の流出土砂量のうち大きいもの
+ * (家のあたりは勾配がゆるく、式では上流より小さく出ることがあるため)。
+ * 崩れそうな所 slideAt を指したときは、調査値はそこを集水域に含む地点にだけ入れ、おすすめ (best) もその地点だけから選ぶ
+ * (崩れそうな所より上流の堰堤や別の支流の堰堤は、崩れた土砂をとめられない)。
+ * sourcesFor(地点, evalDam の結果 | null) は、その地点の出どころ (catchmentSources の結果) を返す関数。
+ * 返り値: { error: null | 'needSlide' | 'slideNotAbove' | 'outflow', base, sites, best, tried, skipped, truncated } / 途中でやめたら null
+ */
+export async function searchProtect(ctx, home, opt = {}) {
+  const { dam: damOpt = {}, out: outOpt = {}, slideAt = -1, sourcesFor, every = 15, minGap = 100, onProgress, isCancelled } = opt;
+  const o = { ...OUTFLOW_DEFAULTS, ...outOpt };
+  const fail = (error) => ({ error, base: 0, sites: [], best: [], tried: 0, skipped: 0, truncated: false });
+  const survey = o.slideMode === 'survey' && o.slideSurvey > 0;
+  if (survey && slideAt < 0) return fail('needSlide');
+  const outFor = (src, tan) => outflowVolume(src, tan, survey && !src.cells.includes(slideAt) ? { ...o, slideSurvey: 0 } : o);
+  const homeSrc = sourcesFor(home, null);
+  if (slideAt >= 0 && !homeSrc.cells.includes(slideAt)) return fail('slideNotAbove');
+  const homeOut = outFor(homeSrc, bedSlope(ctx, home));
+  if (homeOut.error) return fail('outflow');
+  const cand = upstreamSites(ctx, home, { every, minDist: opt.minDist ?? 30, maxSites: opt.maxSites ?? 300 });
+  const sites = [];
+  let base = homeOut.V, truncated = !!homeSrc.truncated, t0 = Date.now();
+  for (let k = 0; k < cand.length; k++) {
+    if (Date.now() - t0 > 30) { // 画面を固めない
+      if (onProgress) onProgress(k, cand.length);
+      await new Promise((ok) => setTimeout(ok, 0));
+      t0 = Date.now();
+    }
+    if (isCancelled && isCancelled()) return null;
+    const dam = cand[k].cell;
+    const r = evalDam(ctx, dam, { ...damOpt, keepCells: false });
+    if (!usableResult(r) || !(r.Vtrap > 0)) continue;
+    const src = sourcesFor(dam, r), out = outFor(src, r.i0);
+    if (out.error) continue;
+    base = Math.max(base, out.V);
+    sites.push({ dam, dist: cand[k].dist, Vtrap: r.Vtrap, Vdam: r.Vdam, inflow: out.V, captured: Math.min(out.V, r.Vtrap), truncated: r.truncated, below: slideAt < 0 || src.cells.includes(slideAt) });
+  }
+  for (const x of sites) x.remain = base - x.captured;
+  const best = [], { W, cell } = ctx;
+  for (const x of [...sites].sort((p, q) => q.captured - p.captured || p.Vdam - q.Vdam)) {
+    if (best.length >= 3 || !(x.captured > 0)) break;
+    if (!x.below) continue;
+    if (best.every((y) => Math.hypot(x.dam % W - y.dam % W, ((x.dam / W) | 0) - ((y.dam / W) | 0)) * cell >= minGap)) best.push(x);
+  }
+  return { error: null, base, sites, best, tried: cand.length, skipped: cand.length - sites.length, truncated };
+}
+
 export const SOURCE_CLASSES = [
   { key: 'other', label: '集水域 (その他)', color: [235, 240, 245] },
   { key: 'bedSteep', label: '渓床 15°以上 (土石流の発生区間の目安)', color: [215, 48, 31] },

@@ -36,15 +36,25 @@
 
     <div id="errBox" class="errbox" hidden></div>
 
+    <section id="protect">
+      <h2>家を守れる場所を探す <i class="q" data-h="家より上流の渓流 (支流も) に、いまの高さ・型式の堰堤を 1 基ずつ置いてみて、家へ来る土砂がいちばん減る場所を 3 つまで出します。崩れそうな所 (盛り土など) を指すと、それより下の場所だけから選びます。">?</i></h2>
+      <div class="btns"><button id="bHome">① 家のある所を指す</button><button id="bSlide">崩れそうな所を指す (あれば)</button></div>
+      <div class="btns"><button id="bProtect" class="primary" disabled>② 守れる場所を探す</button><button id="bProtClear" hidden>消す</button></div>
+      <div class="help" id="protState"></div>
+      <div id="protOut"></div>
+    </section>
+
     <section id="result">
       <h2>結果 <span id="damName" class="tag"></span></h2>
       <div id="resultBody" hidden>
-        <div class="big">
-          <div><span id="rVLabel">ためられる量</span><b id="rV"></b></div>
+        <div class="big" id="rBig">
+          <div class="cols" id="rCols" hidden><span></span><em>計画<small>水通しまで</small></em><em>袖まで<small>積もったら</small></em></div>
+          <div><span id="rVLabel">ためられる量</span><b id="rV"></b><b id="rVW" class="wing" hidden></b></div>
           <div class="out"><span>上流から来る量 <i class="q" data-h="計画流出土砂量。上の「大雨」のときの 1 回の土石流で、上流から出てくる土砂の量 (指針の式で概算)。ほかの条件は下の「流出土砂量の条件」。まとめて計算するときは、上流の堰堤でとめる分を引いた量。">?</i></span><b id="rOut"></b></div>
           <div class="note" id="rOutNote" hidden></div>
-          <div class="out"><span>下流へ出る量</span><b id="rPass"></b></div>
+          <div class="out"><span>下流へ出る量</span><b id="rPass"></b><b id="rPassW" class="wing" hidden></b></div>
         </div>
+        <div class="help" id="rWingNote" hidden></div>
         <div class="fillbar"><div id="fillBar"></div><span id="fillTxt"></span></div>
         <label class="row">たまる様子 (3D)
           <span><input id="prog" type="range" min="0" max="100" step="1" value="100"> <b id="progV"></b> <button id="bPlay">▶</button></span>
