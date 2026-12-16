@@ -1,7 +1,7 @@
 // 土砂の出どころ (流出土砂量の計算に使う場所) を場所ごと・谷ごとに分けるテスト
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evalDam, catchmentSources, outflowVolume, sourceShares, stepLen, mainDonor, zeroCandidates, withZeroLines, rasterLine } from '../web/js/core.js';
+import { evalDam, catchmentSources, outflowVolume, sourceShares, stepLen, mainDonor, zeroCandidates, withZeroLines, rasterLine, heightLimit, pickBest } from '../web/js/core.js';
 import { terrain } from './helpers.mjs';
 
 /** 渓流の上のはし h から、渓流でないセルを通って上流へ行く最長の道の長さ (テスト用に別に数える) */
@@ -196,6 +196,14 @@ test('堰堤から流れを下った先にある堤軸のセルは出発点に�
   assert.ok(rel(s.L12, src.L12) < 1e-6);
 });
 
+test('堰堤の水が堤軸に沿って隣のセルへ流れるとき、そのセルは出発点のまま (自分の谷を外さない)', () => {
+  // 堰堤のすぐ下流のセルも堤軸のセルとして渡す (堤軸から出る前の区間)。外すのは堤軸から出たあとに横切る所だけ
+  const next = ctx.rec[dam];
+  const s = catchmentSources(ctx, dam, { roots: [...res.axisCells, next] });
+  assert.ok(Array.from(s.cells.subarray(0, s.nRoot)).includes(next), '堰堤のすぐ下流の堤軸のセルが出発点から外れた');
+  assert.ok(s.cells.length >= src.cells.length);
+});
+
 test('長い堤軸がとなりの低い谷を横切っても、その谷の流れは数えない (堤軸は堰堤から続く谷の中だけ)', () => {
   // 谷 A (列 30) の右に、天端より低い尾根 (列 55、谷 A の河床 + 5 m) をはさんで、20 m 低い谷 B (列 80)。
   // 堰堤 (谷 A、高さ 10 m) の堤軸は尾根を越えて谷 B を横切り、その先で閉じる
@@ -215,6 +223,92 @@ test('長い堤軸がとなりの低い谷を横切っても、その谷の流�
   // 谷 B の河床 (列 80) は集水域に入らない
   assert.ok(!Array.from(s.cells).some((i) => Math.abs((i % Wd) - 80) <= 2), '谷 B が集水域に入った');
   assert.ok(s.L11 <= only.L11 * 1.05 + 10, `L11 ${s.L11} vs 堰堤だけ ${only.L11}`);
+  // 堆砂も出どころと同じく谷 A だけ (谷 B にたまる計算にしない)
+  const inB = Array.from(rv.cells).filter((i) => (i % Wd) > 55);
+  assert.equal(inB.length, 0, `谷 B に堆砂のセルが ${inB.length} 個`);
+  const inSrc = new Set(s.cells);
+  const outside = Array.from(rv.cells).filter((i) => !inSrc.has(i));
+  assert.equal(outside.length, 0, `出どころの集水域の外に堆砂のセルが ${outside.length} 個`);
+  assert.ok(rv.Vtrap > 0, '谷 A の捕捉量が 0');
+});
+
+test('堤体がとなりの谷をまたぐと知らせ、またがない高さの上限 (尾根の高さ − 袖) を出す', () => {
+  // 上と同じ地形: 谷 A (列 30) の右に、列 55 で河床 + 5 m の尾根、その先に 20 m 低い谷 B
+  const Wd = 121, Hd = 400, C = 2, Sl = 0.1;
+  const v = terrain(Wd, Hd, C, (r, c) => {
+    const bed = 600 - Sl * r * C;
+    if (c < 30) return bed + 0.5 * (30 - c) * C;
+    if (c <= 55) return bed + 0.1 * (c - 30) * C;
+    return bed - 20 + 0.5 * Math.abs(c - 80) * C;
+  }, 2000);
+  const damV = 300 * Wd + 30;
+  const rv = evalDam(v, damV, { height: 10 }); // 袖の上端 = 河床 + 12 m > 尾根
+  assert.ok(rv.crossing, 'またいでいるのに知らせない');
+  assert.ok(Math.abs(rv.crossing.ridge - (rv.zb + 5)) < 0.3, `尾根の高さ ${rv.crossing.ridge - rv.zb}`);
+  const lim = heightLimit(v, damV, { height: 10 });
+  assert.equal(lim.hMax, 3); // 河床 + 5 m の尾根 − 袖 2 m
+  const ok = evalDam(v, damV, { height: lim.hMax });
+  assert.equal(ok.crossing, null);
+  assert.ok(!ok.open, '上限の高さで谷が閉じない');
+  assert.ok(evalDam(v, damV, { height: lim.hMax + 0.5 }).crossing, '上限より高いのにまたがない');
+  // 最適位置の探索: またぐ地点は候補にしない (上限の高さなら候補になる)
+  assert.equal(pickBest([{ ...rv, s: 0 }], 1).length, 0, 'またぐ地点が候補に入った');
+  assert.equal(pickBest([{ ...ok, s: 0 }], 1).length, 1, '上限の高さでも候補にならない');
+  // 袖なし: またがないのは尾根の高さ (5 m) まで。ただし尾根の先 20 m 以内で地面が下がると「小さな高まりで止まっただけ」
+  // (谷が閉じない) とみなすので、上限はそれより低い 3 m になる
+  const lim0 = heightLimit(v, damV, { notchDepth: 0 });
+  assert.equal(lim0.hMax, 3);
+  assert.ok(evalDam(v, damV, { height: 5, notchDepth: 0 }).notClosed);
+  // となりの谷が無い V 字谷 (はじめの地形) はまたがない
+  assert.equal(res.crossing, null);
+  assert.ok(heightLimit(ctx, dam).hMax >= 10);
+});
+
+test('谷底が横に傾いているだけ (尾根が無い) なら、堤軸は低い側まで続き、堆砂も削らない', () => {
+  // 幅 40 m の谷底 (列 20〜40) が左へ 3.2 m 傾く。堰堤は高い側 (列 39) の溝 (深さ 0.5 m)
+  const Wd = 61, Hd = 400, C = 2, Sl = 0.1, tilt = 3.2;
+  const v = terrain(Wd, Hd, C, (r, c) => {
+    const bed = 600 - Sl * r * C;
+    if (c < 20) return bed + 0.5 * (20 - c) * C;
+    if (c > 40) return bed + tilt + 0.5 * (c - 40) * C;
+    const f = bed + tilt * (c - 20) / 20;
+    return c === 39 ? f - 0.5 : f;
+  }, 1000);
+  const damV = 300 * Wd + 39;
+  assert.ok(v.isCh[damV], '溝が渓流になっていない');
+  const rv = evalDam(v, damV, { height: 10 });
+  const cols = rv.axisCells.map((i) => i % Wd);
+  assert.ok(Math.min(...cols) <= 21, `堤軸の出発点が低い側まで続いていない (列 ${Math.min(...cols)})`);
+  // 低い側の谷底 (列 20〜25) にも堆砂がある
+  const low = Array.from(rv.cells).filter((i) => (i % Wd) <= 25 && (i % Wd) >= 20);
+  assert.ok(low.length > 100, `低い側の堆砂のセル ${low.length}`);
+  const s = catchmentSources(v, damV, { roots: rv.axisCells });
+  const inSrc = new Set(s.cells);
+  assert.equal(Array.from(rv.cells).filter((i) => !inSrc.has(i)).length, 0, '出どころの集水域の外に堆砂がある');
+});
+
+test('谷底の小さな州の向こうの低い流れ筋が、すぐ下流で堰堤の川に合流するなら、同じ谷として切らない', () => {
+  // 幅 40 m の谷底 (列 20〜40)。堰堤は列 36 の溝。列 30 に高さ 1.5 m の州 (1 セル幅)、その左の谷底は 2 m 低い。
+  // 30 m 下流 (行 315〜) で州が切れ、谷底は列 25 へ向かってすぼまる (2 本の流れ筋が合流する)
+  const Wd = 61, Hd = 400, C = 2, Sl = 0.1;
+  const v = terrain(Wd, Hd, C, (r, c) => {
+    const bed = 600 - Sl * r * C;
+    if (c < 20) return bed - 2 + 0.5 * (20 - c) * C;
+    if (c > 40) return bed + 0.5 * (c - 40) * C;
+    if (r >= 315) return bed - 2 + 0.1 * Math.abs(c - 25) * C;
+    if (c === 30) return bed + 1.5;
+    if (c < 30) return bed - 2;
+    return c === 36 ? bed - 0.3 : bed;
+  }, 1000);
+  const damV = 300 * Wd + 36;
+  assert.ok(v.isCh[damV], '溝が渓流になっていない');
+  const rv = evalDam(v, damV, { height: 10 });
+  const cols = rv.axisCells.map((i) => i % Wd);
+  assert.ok(Math.min(...cols) <= 22, `堤軸の出発点が州の向こうへ続いていない (列 ${Math.min(...cols)})`);
+  const left = Array.from(rv.cells).filter((i) => (i % Wd) < 30 && (i % Wd) >= 20);
+  assert.ok(left.length > 100, `州の向こうの堆砂のセル ${left.length}`);
+  const inSrc = new Set(catchmentSources(v, damV, { roots: rv.axisCells }).cells);
+  assert.equal(Array.from(rv.cells).filter((i) => !inSrc.has(i)).length, 0, '出どころの集水域の外に堆砂がある');
 });
 
 test('同じ平らな谷底を並んで流れる流れ筋は 1 本だけ数える', () => {

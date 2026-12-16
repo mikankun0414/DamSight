@@ -102,3 +102,5 @@ details[open] > summary { margin-bottom: 4px; }
 .plan b { font-variant-numeric: tabular-nums; }
 #rOutNote { display: block; margin: -4px 2px 0; padding: 0 4px; background: none; border: none; text-align: right; }
 [hidden] { display: none !important; }
+.bHLim { margin: 2px 0 0; padding: 1px 8px; font-size: 12px; cursor: pointer; }
+#hLimit { margin: -2px 0 6px; }

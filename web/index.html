@@ -22,6 +22,7 @@
       <label class="row">有効高 H
         <span><input id="pH" type="range" min="2" max="30" step="0.5" value="10"> <b id="pHV"></b></span>
       </label>
+      <div class="note" id="hLimit" hidden></div>
       <label class="row">型式
         <select id="pType"><option value="closed">不透過型 (コンクリート)</option><option value="partial">部分透過型 (上がスリット)</option><option value="open">透過型 (鋼製の格子)</option><option value="slit">透過型 (コンクリートスリット)</option></select></label>
       <label class="row" id="pPermRow"><span>透過部の高さ (m) <i class="q" data-h="部分透過型の、上のすき間 (スリット) の部分の高さ。ふだんの土砂はその下端 (天端 − この高さ) までたまり、その上〜計画堆砂面がためられる量 (指針 図-13)。">?</i></span><input id="pPerm" type="number" min="0.5" max="30" step="0.5" value="5"></label>

@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 import {
-  makeContext, setChannelThreshold, evalDam, snapToChannel, channelProfile, mainDonor,
+  makeContext, setChannelThreshold, evalDam, snapToChannel, channelProfile, mainDonor, heightLimit,
   scanChannel, pickBest, usableResult, catchmentSources, sourceShares, flowPathTo, SOURCE_CLASSES, sectionName,
   outflowVolume, fillTable, fillParam, fillSurface, validateDamParams, validateOutflow,
   damWall, routePlan, sampleZ, DEFAULTS, OUTFLOW_DEFAULTS, zeroCandidates, withZeroLines, rasterLine,
@@ -1122,12 +1122,33 @@ function moveActive(stepM) {
 const row = ([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`;
 const W_ = (t) => `<span class="warn">${t}</span>`;
 
+/**
+ * この地点で、堤体がとなりの谷をまたがず谷が閉じる有効高 H の上限 (H のスライダーの範囲・刻みで探す)。
+ * 地点と袖・水通しの条件が同じなら使い回す
+ */
+function limitOf(d) {
+  if (!d || !d.params) return null;
+  const p = d.params, el = $('pH');
+  const key = [d.idx, p.notchWidth, p.notchDepth, p.maxHalfLength, el.min, el.max, el.step].join(':');
+  if (d.limKey !== key) {
+    d.lim = heightLimit(S.ctx, d.idx, { ...p, minH: +el.min, maxH: +el.max, step: +el.step });
+    d.limKey = key;
+  }
+  return d.lim;
+}
+const limitButton = (h) => ` <button type="button" class="bHLim" data-h="${h}">H を ${fmt(h, 1)} m に下げる</button>`;
+function lowerToLimit(h) {
+  $('pH').value = h;
+  onParam(true);
+}
+
 function renderPanel() {
   const d = S.active;
   $('resultBody').hidden = !d;
   // 入力がおかしいあいだは、前の結果をうすく表示する (計算し直していないので)
   $('resultBody').style.opacity = S.formErrors.length ? 0.35 : '';
   $('hint').hidden = !!d;
+  if (!d || !d.result) $('hLimit').hidden = true;
   $('pHV').textContent = (+$('pH').value).toFixed(1) + ' m';
   $('pRatioV').textContent = (+$('pRatio').value).toFixed(2);
   $('exagV').textContent = (+$('exag').value).toFixed(1) + ' 倍';
@@ -1156,6 +1177,15 @@ function renderPanel() {
     $('rE').textContent = r.Vdam > 0 && r.Vtrap > 0 ? fmt(r.efficiency, 1) + ' 倍' : '—';
     // 注意書き
     const warns = [];
+    const lim = limitOf(d);
+    if (r.crossing) {
+      const c = r.crossing;
+      let t = `堤体${r.axis.wing > 0 ? ' (袖の端まで)' : ''}が、堰堤から ${fmt(c.s)} m の所で尾根 (河床 + ${fmt(c.ridge - r.zb, 1)} m) を越えて、となりの谷をまたいでいます。`
+        + 'この高さでは、この地点に 1 つの堰堤として建てるのはむずかしく、堤体積も大きく出ます。';
+      if (lim && lim.hMax !== null) t += ` 谷の中に収まる高さは ${fmt(lim.hMax, 1)} m までです。` + limitButton(lim.hMax);
+      else t += ' この地点では、いちばん低い高さでもまたぎます。両岸の尾根が高い所 (上流か下流) に置き直してください。';
+      warns.push(t);
+    }
     if (r.truncated) warns.push('堆砂の範囲がデータの端やデータの無い所で切れています。実際の容量はこれより大きい可能性があります。');
     if (r.edge) warns.push('堤軸 (堰堤の横の線) がデータの範囲の端・データの無い所にかかっています。堤体積は正しくありません。');
     else if (r.notClosed) warns.push('袖の先で地面がまた低くなっています (小さな高まりで止まっただけ)。谷が閉じていない可能性があります。');
@@ -1173,6 +1203,21 @@ function renderPanel() {
     if (src && src.truncated) warns.push('集水域がデータの範囲の端で切れています。流出土砂量は小さく出ています。');
     $('rWarn').hidden = !warns.length;
     $('rWarn').innerHTML = warns.length ? '<ul>' + warns.map((t) => `<li>${t}</li>`).join('') + '</ul>' : '';
+    // 有効高 H の上限 (となりの谷をまたがず、谷が閉じる高さ)
+    const hl = $('hLimit');
+    hl.hidden = !lim;
+    if (lim) {
+      const H = +$('pH').value;
+      if (lim.hMax !== null) {
+        hl.innerHTML = `この地点の上限: <b>${fmt(lim.hMax, 1)} m</b> (これより高いと、となりの谷をまたぐか、谷が閉じません)`
+          + (H > lim.hMax + 1e-9 && !r.crossing ? limitButton(lim.hMax) : ''); // またいでいるときのボタンは警告の中
+      } else {
+        hl.innerHTML = lim.reason === 'cross'
+          ? `<span class="warn">この地点では、${fmt(+$('pH').min, 1)} m でも堤体がとなりの谷をまたぎます。</span>`
+          : `<span class="warn">この地点では、どの高さでも谷が閉じません。</span>`;
+      }
+    }
+    for (const b of document.querySelectorAll('.bHLim')) b.onclick = () => lowerToLimit(+b.dataset.h);
     const f = d.flow || { inflow: outV(d), captured: 0, passed: 0, upCaptured: 0 };
     const V = f.inflow, cap = f.captured, pass = f.passed;
     $('rOut').textContent = o.error ? '—' : fmtV(V);
@@ -1401,7 +1446,7 @@ function drawChart() {
     const k = sc.prof.cells.indexOf(S.active.idx);
     if (k >= 0) { const x = X(sc.prof.dist[k]); g.strokeStyle = '#2f6f9f'; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(x, T); g.lineTo(x, h - B); g.stroke(); g.setLineDash([]); }
   }
-  g.fillStyle = '#556'; g.fillText('下流 ← 渓流沿いの距離 → 上流     棒: 効率 (左の目盛り) / 青線: 捕捉土砂量 (右の目盛り) / 灰色: 谷が閉じない・範囲の端 / 背景: 青=2°未満 緑=2〜10° 黄緑=10〜15° 黄=15〜20° 橙=20°以上', L + 6, T + 12);
+  g.fillStyle = '#556'; g.fillText('下流 ← 渓流沿いの距離 → 上流     棒: 効率 (左の目盛り) / 青線: 捕捉土砂量 (右の目盛り) / 灰色: 谷が閉じない・範囲の端・となりの谷をまたぐ / 背景: 青=2°未満 緑=2〜10° 黄緑=10〜15° 黄=15〜20° 橙=20°以上', L + 6, T + 12);
   cv.onclick = (e) => {
     const s = (e.offsetX - L) / (w - L - R) * smax;
     let best = res[0];

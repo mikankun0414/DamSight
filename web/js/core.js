@@ -48,7 +48,7 @@ export function makeContext(meta, z, rec, acc) {
 function nextGen(ctx) {
   if (ctx.gen > 2e9) {
     ctx.mark.fill(0); ctx.chMark.fill(0); ctx.entryMark.fill(0); ctx.wall.fill(0);
-    for (const k of ['catchMark', 'rootMark', 'bar', 'shMain']) if (ctx[k]) ctx[k].fill(0);
+    for (const k of ['catchMark', 'rootMark', 'bar', 'shMain', 'wallCut']) if (ctx[k]) ctx[k].fill(0);
     ctx.gen = 0;
   }
   return ++ctx.gen;
@@ -382,8 +382,10 @@ function inCatchment(ctx, i, wallGen, gen) {
   const path = ctx.catchPath || (ctx.catchPath = []);
   path.length = 0;
   let c = i, res;
+  const cut = ctx.wallCut;
   for (;;) {
-    if (ctx.wall[c] === wallGen) { res = gen; break; }
+    // 堤軸のうち、となりの低い谷へ下りた先 (axisRun で外した所) を横切る流れは集水域の外
+    if (ctx.wall[c] === wallGen) { res = cut && cut[c] === wallGen ? -gen : gen; break; }
     if (cm[c] === gen || cm[c] === -gen) { res = cm[c]; break; }
     path.push(c);
     c = ctx.rec[c];
@@ -556,9 +558,35 @@ function levelOf(ctx, P, kind, anchor, keepCells, fill = null) {
 
 /** 堤軸の区間を、堰堤の河床からこれ以上低い所で切る (m) */
 const AXIS_DIP = 1;
+/** 低い所の流れが、堰堤から下流へこの距離 (m) 以内で堰堤の川に合流するなら、同じ谷の並んだ流れ筋として切らない */
+const AXIS_JOIN = 100;
 
-/** 堤軸のセル (axisLine の並び + 最後に堰堤のセル) から、堰堤から左右へ続く谷の中の区間を返す */
-function axisRun(ctx, dam, wallCells, crest) {
+/**
+ * 堤軸のセル (axisLine の並び + 最後に堰堤のセル) から、堰堤から左右へ続く谷の中の区間を返す。
+ * 堰堤から左右へたどり、河床より AXIS_DIP m を超える高まり (尾根) を越えたあとで、河床より AXIS_DIP m 以上
+ * 低い所 (となりの低い谷) に下りたら、そこから先は区間に入れない。高まりが無ければ (谷底が横に傾いているだけ) 切らない。
+ * 低い所の流れが堰堤から下流 AXIS_JOIN m 以内で堰堤の川に合流するときも、谷底の州の向こうの流れ筋とみて切らない。
+ * wallGen を渡すと、区間に入れなかった壁のセル (その先と、区間の中でも天端以上のセル) に ctx.wallCut の印を付ける。
+ * 堆砂の計算 (inCatchment) はこの印の壁を横切る流れを集水域の外とし、出どころ (axisCells が出発点) とそろえる
+ */
+/** w から流れを下ると、堰堤から下流 AXIS_JOIN m 以内で堰堤の川に合流するか (堰堤ごとに作る関数) */
+function rejoinsFn(ctx, dam) {
+  let near = null;
+  return (w) => {
+    if (!near) {
+      near = new Set([dam]);
+      for (let c = dam, L = 0; ctx.rec[c] >= 0 && L <= AXIS_JOIN; c = ctx.rec[c]) { L += stepLen(ctx, c, ctx.rec[c]); if (L <= AXIS_JOIN) near.add(ctx.rec[c]); }
+    }
+    for (let c = w, L = 0; c >= 0 && L <= 2 * AXIS_JOIN; ) {
+      if (near.has(c)) return true;
+      const r = ctx.rec[c]; if (r < 0) break;
+      L += stepLen(ctx, c, r); c = r;
+    }
+    return false;
+  };
+}
+
+function axisRun(ctx, dam, wallCells, crest, wallGen = 0) {
   const { z, valid } = ctx;
   const line = wallCells.slice(0, -1); // 最後は堰堤のセル
   const ok = (w) => valid[w] && z[w] < crest;
@@ -570,16 +598,75 @@ function axisRun(ctx, dam, wallCells, crest) {
     line.forEach((w, k) => { const d = (w % W - c0) ** 2 + (((w / W) | 0) - r0) ** 2; if (d < bd) { bd = d; k0 = k; } });
   }
   const out = [];
+  if (wallGen && (!ctx.wallCut || ctx.wallCut.length !== ctx.n)) ctx.wallCut = new Int32Array(ctx.n);
   if (k0 < 0) return line.filter(ok);
   const floor = z[dam] - AXIS_DIP;
+  const rise = z[dam] + AXIS_DIP;
+  const cut = (w) => { if (wallGen && w !== dam) ctx.wallCut[w] = wallGen; };
+  const rejoins = rejoinsFn(ctx, dam);
   for (const step of [-1, 1]) {
-    for (let k = step < 0 ? k0 : k0 + 1; k >= 0 && k < line.length; k += step) {
+    let k = step < 0 ? k0 : k0 + 1, hi = -Infinity;
+    for (; k >= 0 && k < line.length; k += step) {
       const w = line[k];
-      if (!valid[w] || !(z[w] >= floor)) break; // となりの低い谷へ下りた (またはデータなし)
-      if (ok(w)) out.push(w);
+      if (!valid[w]) break; // データなし
+      if (z[w] < floor && hi > rise && !rejoins(w)) break; // 尾根を越えて、となりの低い谷へ下りた
+      if (ok(w)) out.push(w); else cut(w);
+      if (z[w] > hi) hi = z[w];
     }
+    for (; k >= 0 && k < line.length; k += step) cut(line[k]);
   }
   return out;
+}
+
+/**
+ * 堤体 (袖の端まで) が尾根を越えて、となりの谷をまたいでいるか。
+ * 堰堤から左右へ堤体の線をたどり、河床より AXIS_DIP m を超える高まり (尾根) を越えたあと、その最高の地面より
+ * AXIS_DIP m 以上低い所 (尾根の向こうの谷) に下りて、
+ * そこの流れが堰堤の川にすぐ (下流 AXIS_JOIN m 以内) 合流しないなら「またいでいる」。
+ * 返り値: null (またいでいない) / { side: 0 (左 = +側) | 1, cell, s (堰堤からの距離 m), ridge (越えた尾根の高さ) }
+ */
+export function axisCrossing(ctx, dam, ax, rejoins = null) {
+  const { W, cell, z, valid } = ctx;
+  const a = ax.axis, line = ax.barrier.cells;
+  const sOf = (i) => ((i % W) - a.c) * a.ax * cell + (((i / W) | 0) - a.r) * a.ay * cell;
+  const sides = [[], []];
+  for (const i of line) {
+    if (i === dam) continue;
+    const s = sOf(i);
+    if (s > 0 && s <= a.wleft) sides[0].push([s, i]);
+    else if (s < 0 && -s <= a.wright) sides[1].push([-s, i]);
+  }
+  rejoins = rejoins || rejoinsFn(ctx, dam);
+  for (let k = 0; k < 2; k++) {
+    sides[k].sort((p, q) => p[0] - q[0]);
+    let hi = z[dam];
+    for (const [s, i] of sides[k]) {
+      if (!valid[i]) break;
+      if (hi > z[dam] + AXIS_DIP && z[i] < hi - AXIS_DIP && !rejoins(i)) return { side: k, cell: i, s, ridge: hi };
+      if (z[i] > hi) hi = z[i];
+    }
+  }
+  return null;
+}
+
+/**
+ * この地点で、堤体がとなりの谷をまたがず、谷が閉じる (open でない) いちばん高い有効高 H (m)。
+ * H を maxH から step ずつ下げて調べる (袖の高さ・水通し幅・堤軸の最大長は opt のとおり)。
+ * 返り値: { hMax (見つからなければ null), atCurrent: 今の H でまたいでいるか, reason }
+ */
+export function heightLimit(ctx, dam, opt = {}) {
+  const p = { ...DEFAULTS, ...opt };
+  const maxH = opt.maxH ?? 30, minH = opt.minH ?? 2, step = opt.step ?? 0.5;
+  const zb = ctx.z[dam], rejoins = rejoinsFn(ctx, dam);
+  // 見つからないときの理由は、いちばん低い H での結果 ('cross' = そこでもまたぐ / 'open' = 谷が閉じない)
+  let reason = 'none';
+  for (let H = maxH; H >= minH - 1e-9; H = Math.round((H - step) * 1e6) / 1e6) {
+    const ax = damAxis(ctx, dam, zb + H, { ...p, height: H }, nextGen(ctx));
+    if (axisCrossing(ctx, dam, ax, rejoins)) { reason = 'cross'; continue; }
+    if (ax.open) { reason = 'open'; continue; }
+    return { hMax: H };
+  }
+  return { hMax: null, reason };
 }
 
 /** 堰堤ごとの共通の下ごしらえ (堤軸・壁・上流の渓流・ほかの堰堤の堤体) */
@@ -614,13 +701,20 @@ function prepare(ctx, dam, p) {
   // 堆砂がとどきうる長さ: 面と河床の差が無くなる距離の 3 倍 (最大 5 km)
   const lmax = Math.min(5000, 3 * p.height / Math.max(i0 - ip, 0.003) + 50);
   const chGen = nextGen(ctx);
-  // 堤軸のうち谷の中 (天端より低い) のセル
-  const inValley = ax.wallCells.filter((w) => ctx.valid[w] && ctx.z[w] < crest);
-  const list = upstreamChannels(ctx, dam, chGen, lmax, crest, ip, inValley, barGen);
-  // 流出土砂量の集水域の出発点にする堤軸のセル: 堰堤から左右へ続く区間のうち、堰堤の河床より
-  // AXIS_DIP m 以上低い所 (尾根を越えたとなりの低い谷) の手前まで。長い堤軸がとなりの谷を横切っても、
-  // その谷の流れは数えない
-  const axisCells = axisRun(ctx, dam, ax.wallCells, crest);
+  // 堤軸のうち、堰堤から左右へ続く谷の中 (天端より低い) のセル: 堰堤の河床より AXIS_DIP m 以上低い所
+  // (尾根を越えたとなりの低い谷) の手前まで。長い堤軸がとなりの谷を横切っても、その谷には堆砂を広げず、
+  // 流出土砂量の出どころにも数えない (堆砂と出どころで同じ区間を使う)。その先の壁には ctx.wallCut の印
+  let axisCells = axisRun(ctx, dam, ax.wallCells, crest, wallGen);
+  // 堰堤から流れを下った線が、いったん堤軸から出たあとにもう一度横切る所 (曲がった谷・谷が閉じない長い堤軸) も外す。
+  // catchmentSources の below と同じ決まり (堰堤から堤軸に沿って続く所は外さない)
+  {
+    const onWall = (c) => ctx.wall[c] === wallGen;
+    let c = ctx.rec[dam], hit = false;
+    for (let g = 0; c >= 0 && onWall(c) && g < 20000; g++) c = ctx.rec[c];
+    for (let g = 0; c >= 0 && g < 20000; c = ctx.rec[c], g++) if (onWall(c) && c !== dam) { ctx.wallCut[c] = wallGen; hit = true; }
+    if (hit) axisCells = axisCells.filter((w) => ctx.wallCut[w] !== wallGen);
+  }
+  const list = upstreamChannels(ctx, dam, chGen, lmax, crest, ip, axisCells, barGen);
   const near = (Math.max(ax.ends[0], ax.ends[1]) + 10) / ctx.cell;
   const catchGen = nextGen(ctx);
   return {
@@ -663,6 +757,7 @@ export function evalDam(ctx, dam, opt = {}) {
     truncated: full.truncated,
     Vdam: ax.Vdam, crestLength: ax.ends[0] + ax.ends[1], damLength: ax.wends[0] + ax.wends[1],
     open: ax.open, edge: ax.edge, notClosed: ax.notClosed, wingOpen: ax.wingOpen,
+    crossing: axisCrossing(ctx, dam, ax), // 堤体が尾根を越えてとなりの谷をまたいでいるか (null = いない)
     efficiency: ax.Vdam > 0 ? Vtrap / ax.Vdam : 0,
     axis: ax.axis,
     axisCells: P.axisCells, // 堤軸のうち、堰堤から続く谷の中のセル (流出土砂量の集水域の出発点に使う)
@@ -824,7 +919,8 @@ export async function scanChannel(ctx, profile, opt = {}, every = 10, onProgress
 }
 
 /** 探索の候補に使えるか (堤が閉じていて、範囲の端で切れていない) */
-export const usableResult = (r) => !r.open && !r.truncated && r.Vdam > 0;
+// 最適位置の候補にできる結果: 谷が閉じ、範囲の端で切れず、堤体がとなりの谷をまたがない
+export const usableResult = (r) => !r.open && !r.truncated && !r.crossing && r.Vdam > 0;
 
 /** 評価列から、互いに minGap m 以上離れた上位 n 地点を選ぶ */
 export function pickBest(results, n = 3, minGap = 150, key = 'efficiency', filter = usableResult) {
@@ -1024,11 +1120,15 @@ export function catchmentSources(ctx, dam, opt = {}) {
   const cells = [dam];
   rootMark[dam] = rootGen;
   // 堰堤から流れを下った線の上にある堤軸のセルは外す (曲がった谷で堤軸が同じ川を下流でもう一度横切るとき、
-  // その間の区間が集水域に入らないように)
+  // その間の区間が集水域に入らないように)。ただし堰堤から堤軸に沿って続く所 (線が堤軸から出る前) は外さない
+  // (堰堤の水が隣の堤軸のセルへ流れるときも、そこへ流れ込む自分の谷を数える)。prepare の wallCut と同じ決まり
   let below = null;
   if (opt.roots && opt.roots.length) {
     below = new Set();
-    for (let c = rec[dam], g = 0; c >= 0 && g < 20000; c = rec[c], g++) below.add(c);
+    const rs = new Set(opt.roots);
+    let c = rec[dam];
+    for (let g = 0; c >= 0 && rs.has(c) && g < 20000; g++) c = rec[c];
+    for (let g = 0; c >= 0 && g < 20000; c = rec[c], g++) below.add(c);
   }
   for (const r of opt.roots || []) if (rootMark[r] !== rootGen && ctx.valid[r] && !below.has(r)) { rootMark[r] = rootGen; cells.push(r); }
   const nRoot = cells.length;
