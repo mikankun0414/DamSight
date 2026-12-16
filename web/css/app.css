@@ -5,6 +5,7 @@ html, body { margin: 0; height: 100%; font-family: "Yu Gothic UI", "Meiryo", sys
 #panel header { padding: 14px 16px 10px; background: #18324a; color: #fff; }
 #panel h1 { margin: 0; font-size: 20px; letter-spacing: .04em; }
 #panel .sub { font-size: 12px; opacity: .9; margin-top: 2px; }
+#panel header a { color: #bfe0ff; }
 .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 8px; background: #2f6f9f; color: #fff; vertical-align: middle; }
 section { padding: 10px 16px; border-bottom: 1px solid #e1e6ea; }
 h2 { font-size: 13px; margin: 2px 0 8px; color: #18324a; }

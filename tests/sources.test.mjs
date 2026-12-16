@@ -377,3 +377,47 @@ test('0次谷の候補: 渓流の横の浅い谷は見つかり、平らな斜�
   assert.equal(outside.L12added, 0);
   assert.ok(outside.L12outside > 30);
 });
+
+test('急斜面の崩壊 (参考): 対象の面積 × 新規崩壊面積比 × 平均崩壊深 × 河道流出率 を V_dy12 に足す', () => {
+  // 谷 (列 40) の左の斜面は 35° (tan 0.7)、右の斜面は 22° (tan 0.4)
+  const Wd = 81, Hd = 260, C = 2, Sl = 0.12;
+  const v = terrain(Wd, Hd, C, (r, c) => 300 + Sl * (Hd - 1 - r) * C + (c < 40 ? 0.7 : 0.4) * Math.abs(c - 40) * C, 2000);
+  const damV = 220 * Wd + 40;
+  const rv = evalDam(v, damV, { height: 8 });
+  const s = catchmentSources(v, damV, { roots: rv.axisCells });
+  const tan = Math.tan(0.6);
+  const base = outflowVolume(s, tan, {});
+  assert.equal(base.Vslope, 0); // はじめは足さない (いまの結果を変えない)
+  const opt = { slopeOn: true, slopeRatio: 0.02, slopeDepth: 1.5, slopeOut: 0.8 };
+  const outs = {};
+  for (const t of ['steep', 'steepWet', 'all']) outs[t] = outflowVolume(s, tan, { ...opt, slopeTarget: t });
+  // 面積の大小: 30° 以上 ≤ 30° 以上 + 水が集まる急斜面 ≤ 山腹全体。左の斜面 (35°) は 30° 以上に入り、右 (22°) は入らない
+  assert.ok(outs.steep.slopeArea > 0 && outs.steep.slopeArea <= outs.steepWet.slopeArea && outs.steepWet.slopeArea <= outs.all.slopeArea);
+  assert.ok(outs.steep.slopeArea < outs.all.slopeArea * 0.8, `30° 以上 ${outs.steep.slopeArea} / 全体 ${outs.all.slopeArea}`);
+  for (const t in outs) {
+    const o = outs[t];
+    assert.ok(Math.abs(o.Vslope - o.slopeArea * 0.02 * 1.5 * 0.8) < 1e-6, t);
+    assert.ok(Math.abs(o.Vslide - (base.Vslide + o.Vslope)) < 1e-6, `${t}: 0次谷の分に足す`);
+    assert.ok(Math.abs(o.Vmovable - (o.Vbed + o.Vslide)) < 1e-6);
+    // 場所ごとの量 (出どころの地図・割合) の合計も同じ
+    const sh = sourceShares(v, s, o);
+    assert.ok(Math.abs(sh.total - o.Vmovable) < 1e-3 * o.Vmovable, `${t}: 場所ごとの合計 ${sh.total} vs ${o.Vmovable}`);
+    assert.ok(Math.abs(sh.Vslope - o.Vslope) < 1e-6 * Math.max(1, o.Vslope));
+  }
+  // 0次谷として数えたセルは、急斜面の崩壊に二重に数えない
+  const all = outs.all, z = s.kind.reduce((a, t, k) => a + ((t === 2 || t === 3) ? 1 : 0), 0);
+  assert.ok(z > 0, '0次谷のセルが無い地形');
+  const none = outflowVolume(s, tan, { ...opt, slopeTarget: 'all', slideMode: 'none' });
+  assert.ok(Math.abs(none.slopeArea - all.slopeArea - z * C * C) < 1e-6, `0次谷を数えないときはそのセルも斜面に入る (${none.slopeArea} vs ${all.slopeArea})`);
+  // 調査値のときは足さない (調査値が崩壊土砂量の全部)
+  const sv = outflowVolume(s, tan, { ...opt, slideMode: 'survey', slideSurvey: 500 });
+  assert.equal(sv.Vslope, 0); assert.equal(sv.Vslide, 500); assert.ok(sv.slopeIgnored);
+  // 入力の確かめ
+  assert.ok(outflowVolume(s, tan, { ...opt, slopeRatio: 1.5 }).error);
+  assert.ok(outflowVolume(s, tan, { ...opt, slopeDepth: -1 }).error);
+  assert.ok(outflowVolume(s, tan, { ...opt, slopeOut: 2 }).error);
+  assert.ok(outflowVolume(s, tan, { ...opt, slopeTarget: 'x' }).error);
+  assert.ok(outflowVolume(s, tan, { ...opt, slopeTarget: 'toString' }).error);
+  // 調査値のときは足さないので、隠れた欄のおかしな値では止めない
+  assert.ok(!outflowVolume(s, tan, { ...opt, slideMode: 'survey', slideSurvey: 500, slopeRatio: 1.5 }).error);
+});

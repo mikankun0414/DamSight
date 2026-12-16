@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>DamSight — 計算式と出典</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: "Yu Gothic UI", "Meiryo", sans-serif; margin: 24px auto; max-width: 1100px; padding: 0 16px; color: #1d2b36; line-height: 1.6; font-size: 14px; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  h2 { font-size: 17px; margin-top: 28px; border-bottom: 2px solid #2b6a96; padding-bottom: 2px; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+  th, td { border: 1px solid #c9d3db; padding: 5px 8px; vertical-align: top; text-align: left; }
+  th { background: #eef3f7; white-space: nowrap; }
+  td.k { white-space: nowrap; }
+  .t { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px; white-space: nowrap; }
+  .t.g { background: #dff0d8; color: #2d5a1e; }
+  .t.r { background: #fcf0d4; color: #7a5200; }
+  .t.a { background: #e8e4f3; color: #4a3a7a; }
+  .note { color: #52616c; font-size: 13px; }
+  code { background: #f2f4f6; padding: 0 3px; }
+  ol.src li { margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<h1>DamSight — 計算式と出典</h1>
+<p class="note">このアプリの計算に使った式・値が、どの資料のどこにあるかの一覧です。ページは資料に印刷されたページ番号です。
+  <span class="t g">指針どおり</span> = 資料の式・値をそのまま使う、
+  <span class="t r">参考</span> = 資料の考え方に沿うが、指針の基本の方法ではない・値に標準が無い、
+  <span class="t a">アプリの決め</span> = 資料に決まりが無く、このアプリで決めたこと (現地・発注者と決め直すもの)。
+  計算のコードは <code>web/js/core.js</code> です。</p>
+
+<h2>資料</h2>
+<ol class="src">
+  <li id="A">[A] 国土技術政策総合研究所「国総研資料 第904号 砂防基本計画策定指針（土石流・流木対策編）解説」平成28年4月 — https://www.nilim.go.jp/lab/bcg/siryou/tnn/tnn0904pdf/ks0904.pdf
+    <br><span class="note">令和7年3月の一部改定 (https://www.nilim.go.jp/lab/rbg/tech_info/2503shishinikaitei/250331_904keikakushishinkaisetu_kaitei.pdf) の新旧対照表で、0次谷と L<sub>dy12</sub> の決め方が変わっていないことを確かめました (ほかの式・値の照合は未)。</span></li>
+  <li id="B">[B] 国土交通省「河川砂防技術基準 調査編 第17章 砂防調査」令和5年5月 — https://www.mlit.go.jp/river/shishin_guideline/gijutsu/gijutsukijunn/chousa/pdf/chousa_17.pdf</li>
+  <li id="C">[C] 中部地方整備局「砂防施設設計要領」第2編 (令和2年3月) — https://www.cbr.mlit.go.jp/kawatomizu/sabou/shisetsu/sekkei_02.pdf</li>
+  <li id="F">[F] 中部地方整備局「砂防施設設計要領」第4編 砂防基本計画 (土砂・洪水氾濫対策計画編) — https://www.cbr.mlit.go.jp/kawatomizu/sabou/shisetsu/sekkei_04.pdf
+    <br><span class="note">4-1 の出典として「河川砂防技術基準 計画編 基本計画編 第3章 砂防 (土砂災害等対策) 計画」を示しています。</span></li>
+  <li id="D">[D] 国土技術政策総合研究所「国総研資料第904号 Q&amp;A」(令和3年10月26日時点) — https://www.nilim.go.jp/lab/rbg/tech_info/faq/904.pdf</li>
+  <li id="E">[E] 山梨県「土木工事設計マニュアル 砂防編」(平成29年4月) 計画編 — https://www.pref.yamanashi.jp/documents/93545/03sabomanual.pdf</li>
+  <li id="G">[G] 「急傾斜地の崩壊による災害の防止に関する法律」(昭和44年法律第57号) 第2条第1項 (急傾斜地 = 傾斜度が 30 度以上の土地)</li>
+  <li id="N">[N] 長野県「土砂災害防止に関する基礎調査技術基準（土石流編）」(令和6年4月)、宮城県「土木設計施工マニュアル（砂防編）」、埼玉県「砂防設計基準（案）」参考資料編
+    <br><span class="note">0次谷の幅・深さの参考にだけ使用。下調べの記録: <code>.ai/reports/zero-valley-policy.md</code></span></li>
+  <li id="H">[H] Moore, I.D., Grayson, R.B., Ladson, A.R. (1991) Digital terrain modelling: a review of hydrological, geomorphological, and biological applications. Hydrological Processes, 5(1), 3–30.</li>
+  <li id="I">[I] Beven, K.J., Kirkby, M.J. (1979) A physically based, variable contributing area model of basin hydrology. Hydrological Sciences Bulletin, 24(1), 43–69.</li>
+  <li id="J">[J] Barnes, R., Lehman, C., Mulla, D. (2014) Priority-flood: An optimal depression-filling and watershed-labeling algorithm for digital elevation models. Computers &amp; Geosciences, 62, 117–127.</li>
+  <li id="K">[K] O'Callaghan, J.F., Mark, D.M. (1984) The extraction of drainage networks from digital elevation data. Computer Vision, Graphics, and Image Processing, 28(3), 323–344.</li>
+</ol>
+
+<h2>1. 堆砂・ためられる量</h2>
+<table>
+<tr><th>項目</th><th>このアプリの式・値</th><th>出典</th><th></th></tr>
+<tr><td class="k">現渓床勾配 θ<sub>o</sub></td><td>堰堤から本川を上流へ 200 m の平均勾配 (区間は変えられる)</td><td>[A] p.25「計画地点から概ね上流200m間の平均渓床勾配」</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">計画堆砂勾配 θ<sub>p</sub></td><td>現渓床勾配 × 0.67 (1/2〜2/3 で変えられる)。上限 1/6 (tan)</td><td>[A] p.40「現渓床勾配の1/2から2/3倍」「1/6の勾配」</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">平常時堆砂勾配 θ<sub>n</sub></td><td>現渓床勾配 × 0.5 以下</td><td>[A] p.40「現渓床勾配の1/2を上限とする」</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">ためられる量 (計画捕捉量)</td><td>透過型: 現渓床〜計画堆砂面 / 不透過型: 平常時堆砂面 (天端から)〜計画堆砂面 / 部分透過型: 平常時堆砂面 (透過部の下端から)〜計画堆砂面</td><td>[A] p.40〜41 図-13、p.42 (3.2.1)</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">除石する前提</td><td>現渓床〜平常時堆砂面 (計画堆積量) も加える</td><td>[A] p.47 (3.3 計画堆積量)</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">堆砂の広がり方</td><td>渓流沿いの距離 l で面 (天端 + 勾配 × l) を作り、谷を横に水平に満たす。堰堤の集水域の外・堤軸の外した区間を横切る流れの所には広げない。面はどの向きにも勾配を超えないようにならす</td><td>—</td><td><span class="t a">アプリの決め</span></td></tr>
+<tr><td class="k">堤体積 (概算)</td><td>堤軸に沿って、天端幅と上下流ののり勾配の台形断面を足す。袖は水通しの外で天端 + 水通しの深さまで。根入れは入れない</td><td>—</td><td><span class="t a">アプリの決め</span> (目安)</td></tr>
+<tr><td class="k">となりの谷をまたぐ判定・有効高の上限</td><td>堤体の線を左右にたどり、河床 + 1 m を超える尾根を越えて 1 m 以上下がり、その流れが堰堤から下流 100 m 以内で合流しない所があれば「またぐ」。上限 = またがず谷が閉じるいちばん高い H (0.5 m 刻み)</td><td>—</td><td><span class="t a">アプリの決め</span></td></tr>
+</table>
+
+<h2>2. 流出土砂量 (上流から来る量)</h2>
+<table>
+<tr><th>項目</th><th>このアプリの式・値</th><th>出典</th><th></th></tr>
+<tr><td class="k">計画流出土砂量</td><td>移動可能土砂量 V<sub>dy1</sub> と運搬可能土砂量 V<sub>dy2</sub> の小さいほう</td><td>[A] p.14、p.27「比較して小さい方の値」</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">移動可能土砂量</td><td>V<sub>dy1</sub> = V<sub>dy11</sub> + V<sub>dy12</sub>、V<sub>dy11</sub> = A<sub>dy11</sub> × L<sub>dy11</sub>、A<sub>dy11</sub> = B<sub>d</sub> × D<sub>e</sub></td><td>[A] p.14 式(1)(2)(3)</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">渓床幅 B<sub>d</sub>・侵食深 D<sub>e</sub></td><td>入力値 (既定 5 m・1.0 m は仮の値)。「LP から推定」は地形からの目安</td><td>[A] p.14〜16 (現地調査で決める。D<sub>e</sub> の調査例 図-4)</td><td><span class="t r">参考</span> (既定値に標準なし)</td></tr>
+<tr><td class="k">0次谷の量 V<sub>dy12</sub></td><td>V<sub>dy12</sub> ≒ A<sub>dy12</sub> × L<sub>dy12</sub>、A<sub>dy12</sub> = B<sub>d</sub> × D<sub>e</sub></td><td>[A] p.17 式(4)(5)</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">0次谷の長さ L<sub>dy12</sub></td><td>渓流 (1次谷) の上のはしごとに、そこから分水嶺 (流域界) までのいちばん長い 1 本</td><td>[A] p.18 図-6、[B] p.17-23、[C] p.2-10「流域最遠点とは流域界を指す」・p.2-11 図2-5-4。ただし [A] p.17 の定義には「支渓がある場合はその長さも加える」とあり、既定では支渓を入れないので、選んで足すまでは少なめに出ます (次の行)</td><td><span class="t g">指針どおり</span> (上のはしの分)</td></tr>
+<tr><td class="k">0次谷の地形</td><td>等高線の凹み (奥行 ÷ 間口 b/a ≥ 0.12) と水の集まり方で候補を探す</td><td>[A] p.17 図-5 (0次谷の地形)。しきい値はアプリの決め</td><td><span class="t a">アプリの決め</span></td></tr>
+<tr><td class="k">横から入る 0次谷 (支渓)</td><td>候補を出し、人が選んで足す。長さは凹みが無くなる所まで</td><td>[A] p.17「支渓がある場合はその長さも加える」、[D] p.2 番号12 (現地踏査で計上が必要と判断したら計上)、[E] p.3-21〜3-22 図3.2.4 (長さは凹みが無くなる地点まで)。既定で入れないこと・候補の探し方はアプリの決め</td><td><span class="t r">参考</span></td></tr>
+<tr><td class="k">0次谷の幅・深さ</td><td>既定 2 m × 0.5 m (1 m³/m)。仮の値</td><td>国・中部に標準値なし。参考: [N] 長野 3.6〜7.3 m³/m、宮城 2.1〜3.4 m³/m、埼玉の計算例 0.5 m³/m</td><td><span class="t r">参考</span></td></tr>
+<tr><td class="k">崩壊土砂量 (調査値)</td><td>調査で推定した量をそのまま V<sub>dy12</sub> にする</td><td>[A] p.17 (1-1)「具体的な発生位置、面積、崩壊深を推定する」</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">急斜面の崩壊 (参考)</td><td>V = 対象の斜面の面積 (地図の上の面積) × 新規崩壊面積比 × 平均崩壊深 × 河道流出率 を 0次谷の量に足す (0次谷に数えた所は除く。調査値のときは足さない)。対象: 30° 以上 / 30° 以上 + 水が集まる急斜面 / 山腹全体。既定: 2%・1.0 m・1.0 (仮の値)</td><td><b>0次谷の量に足す組み合わせはアプリの決め</b>です。指針 [A] p.17 は (1-1) 崩壊の推定 と (1-2) 0次谷の式 の「いずれかの方法」で、両方を足す形ではありません ([B] p.17-23 も同じ)。また、掛け算の式は [F] p.4-5 (4-1)「豪雨型小規模崩壊では山腹面積に豪雨時等における既往の新規崩壊面積比、平均崩壊深、河道流出率、土量の変化率を乗じて算出」と [E] p.3-29 の、水系 (掃流区間など) の計画生産土砂量の式で、土石流の V<sub>dy12</sub> の式ではありません。0次谷の線の上のセルは除きますが、線のまわり (0次谷の幅・渓床の幅とセルのずれ) と、水が集まる急斜面 (0次谷のまわりの凹地) は、0次谷の式と同じ崩れ方を重ねて数えることがあります。<br>そのほかの根拠: 推定のしかたは [A] p.17 (1-1)、平均崩壊深: [E] p.3-63「1～2ｍを標準」(山腹工の効果量の文脈)、30°: [G]。新規崩壊面積比は標準値なし。土量の変化率は [A] p.17「崩壊土砂のかさ増は、原則として行わない」により 1</td><td><span class="t a">アプリの決め</span> (参考の見積もり)</td></tr>
+<tr><td class="k">運搬可能土砂量</td><td>V<sub>dy2</sub> = 10³ × P<sub>p</sub> × A / (1 − K<sub>v</sub>) × C<sub>d</sub> / (1 − C<sub>d</sub>) × K<sub>f2</sub>、P<sub>p</sub> = 24時間雨量、K<sub>v</sub> = 0.4</td><td>[A] p.19 式(6)</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">流出補正率 K<sub>f2</sub></td><td>K<sub>f2</sub> = 0.05 (log A − 2.0)² + 0.05、0.1〜0.5 の範囲</td><td>[A] p.19 図-7</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">土石流濃度 C<sub>d</sub></td><td>C<sub>d</sub> = ρ tanθ / ((σ − ρ)(tanφ − tanθ))、σ = 2,600、ρ = 1,200 kg/m³、φ = 35°、C* = 0.6。0.30 ≤ C<sub>d</sub> ≤ 0.9C*</td><td>[A] p.25 式(12)、p.25〜26</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">1,000 m³ の下限</td><td>選んだときだけ (計画基準点の扱い。堰堤の地点では使わない)</td><td>[A] p.11</td><td><span class="t g">指針どおり</span></td></tr>
+<tr><td class="k">渓床の数え方</td><td>同じ平らな谷底を並んで流れる流れ筋は 1 本 (水のいちばん多い線) にまとめる (30 m 以内・高さの差 1 m 以内)。堤軸はとなりの低い谷の手前まで</td><td>—</td><td><span class="t a">アプリの決め</span></td></tr>
+</table>
+
+<h2>3. 地形の色分け・前処理</h2>
+<table>
+<tr><th>項目</th><th>このアプリの式・値</th><th>出典</th><th></th></tr>
+<tr><td class="k">渓床勾配の区間</td><td>2° 未満 掃流 / 2〜10° 堆積 / 10〜15° 流下 / 15〜20° 発生・流下 / 20° 以上 発生 (目安)</td><td>[A] p.9 図-2 (土砂移動の形態の渓床勾配による目安)</td><td><span class="t r">参考</span></td></tr>
+<tr><td class="k">30° 以上の急斜面</td><td>斜面の傾き 30° 以上</td><td>[G] 第2条第1項</td><td><span class="t r">参考</span></td></tr>
+<tr><td class="k">削る力の強い小さな谷 (SPI)</td><td>SPI = A<sub>s</sub> × tanβ (A<sub>s</sub>: 単位幅あたりの集水面積)。上位 5% を色分け</td><td>[H]。しきい値はアプリの決め</td><td><span class="t a">アプリの決め</span></td></tr>
+<tr><td class="k">水が集まる急斜面 (TWI)</td><td>TWI = ln(A<sub>s</sub> / tanβ)。範囲全体の上位 10% のしきい値を超え、かつ斜面が 20° 以上のセル</td><td>[I]。しきい値はアプリの決め</td><td><span class="t a">アプリの決め</span></td></tr>
+<tr><td class="k">流れの向き・くぼみ埋め</td><td>D8 (8 方向のいちばん急な向き)、Priority-Flood でくぼみを埋める (<code>tools/prep_region.py</code>)</td><td>[K]、[J]</td><td><span class="t g">一般的な方法</span></td></tr>
+<tr><td class="k">データ</td><td>浅間山 南西斜面: H30浅間山砂防管内航空レーザ測量業務の 1 m DEM を 2 m に平均化、航空写真。座標 EPSG:6677</td><td><code>web/data/asama_sw/meta.json</code></td><td></td></tr>
+</table>
+<h2>4. 計算の確かめに使ったもの (アプリの計算には使っていない)</h2>
+<table>
+<tr><th>方法</th><th>何を確かめたか</th><th>結果</th></tr>
+<tr><td class="k">人工の地形のテスト<br><code>tests/</code></td><td>V 字谷・平底の谷・曲がった谷など、答えを手で計算できる地形で、ためられる量・堤体積・流出土砂量の式がそのとおりになるか</td><td>誤差 1〜3% (D8 の格子のずれ)。<code>python -m pytest tests</code> で毎回確かめる</td></tr>
+<tr><td class="k">iRIC (Morpho2DH)<br><code>work/iric/</code></td><td>別の考え方の計算 (土石流と河床変動の 2 次元の数値シミュレーション) で、同じ地点 (浅間山 南西、現渓床勾配 0.23) に H = 14 m の堰堤を置き、上流の崩壊土砂 約 60,000 m³ を流して、たまる量・広さ・長さ・勾配がアプリ (レベル1) と大きく違わないか</td><td>
+  iRIC: 18,460 m³・4,528 m²・長さ 114 m・堆砂勾配 0.087 (天端まで満砂)<br>
+  アプリ (透過型・堆砂勾配 = 現渓床勾配 × 0.5): 23,234 m³・4,616 m²・長さ 143 m・勾配 0.115<br>
+  広さはほぼ同じ、量はアプリが 1.26 倍。iRIC の堆砂勾配は現渓床勾配の 0.38 倍で、指針の 1/2〜2/3 よりゆるい</td></tr>
+</table>
+<p class="note">iRIC は答え合わせの目安です。アプリの式や値を iRIC に合わせて変えてはいません (アプリは指針の式のまま)。
+  iRIC の計算は、渓流に沿った幅 80 m の格子、崩壊土砂を一度に置く、240 秒、厚さ 0.1 m 以上を堆積とみなす、という条件なので、
+  1 地点・1 条件の比べ合わせです。iRIC v4 本体は MIT ライセンス。Morpho2DH (竹林洋史 氏) の結果を論文・外部の資料に出すときは、
+  iRIC の利用条件と引用のしかたを確かめてください (<code>.ai/reports/license-check.md</code>)。
+  入力と結果のファイル (CGNS・図) は重いので git に入れず <code>work/iric/</code> にあります。</p>
+
+<p class="note">このページの出典とページ番号は、手元に取り込んだ資料の文字 (国総研資料第904号・中部地整・山梨県など) と照らし合わせて確かめました (2026-12-16)。
+  [N] と [H]〜[K] は原文のページまでは照合していません。</p>
+</body>
+</html>

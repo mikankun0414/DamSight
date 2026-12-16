@@ -1143,6 +1143,8 @@ export function catchmentSources(ctx, dam, opt = {}) {
   const dist = ctx.srcDist, up = ctx.srcUp;
   for (let k = 0; k < nRoot; k++) dist[cells[k]] = 0;
   const cls = new Uint8Array(cells.length);
+  // 急斜面の崩壊 (参考) の対象の印 (渓流でない斜面のセルだけ): 1 = 30° 以上、2 = 水が集まる急斜面、4 = 山腹 (斜面) のセル
+  const steep = new Uint8Array(cells.length);
   // 流出土砂量の計算に使う「出どころ」の場所: kind 1 = 渓床 (L_dy11)、2 = 0次谷の谷筋、3 = 0次谷の最上端〜分水嶺 (L_dy12)。
   // seg = その区間の長さ (下流のセルまで)。kind ごとの seg の合計が L11・L12valley・L12head と同じになる
   const kind = new Uint8Array(cells.length), seg = new Float64Array(cells.length);
@@ -1177,6 +1179,7 @@ export function catchmentSources(ctx, dam, opt = {}) {
     } else if (t >= deg20 && Math.log(As / Math.max(t, 1e-3)) >= ctx.twiThr) c = 3;
     else if (t >= deg30) c = 4;
     else if (Math.log(As * Math.max(t, 1e-4)) >= ctx.spiThr) c = 5;
+    if (!isCh[i] && k >= nRoot) steep[k] = 4 | (t >= deg30 ? 1 : 0) | (c === 3 ? 2 : 0);
     cls[k] = c;
     area[c] += a1;
     if (z[i] > zmax) zmax = z[i];
@@ -1262,7 +1265,7 @@ export function catchmentSources(ctx, dam, opt = {}) {
   bdList.sort((a, b) => a - b);
   const q = (f) => (bdList.length ? bdList[Math.min(bdList.length - 1, Math.floor(bdList.length * f))] : 0);
   return {
-    dam, cells: Int32Array.from(cells), nRoot, cls, kind, seg, area: Array.from(area), chLen,
+    dam, cells: Int32Array.from(cells), nRoot, cls, kind, seg, steep, area: Array.from(area), chLen,
     total: cells.length * a1, relief: zmax - z[dam], farthest: far, truncated,
     L11: chLen.bedSteep + chLen.bedGentle, dupCells: dup.reduce((a, b) => a + b, 0),
     L12: L12valley + L12head, L12valley, L12head, heads, zeroHeads, zeroArea, zeroMode,
@@ -1288,6 +1291,9 @@ export function sourceShares(ctx, src, out, opt = {}) {
   const N = cells.length, nRoot = src.nRoot || 1;
   const demBd = o.bdMode === 'dem' && src.bdOkLen > 0;
   const zeroOn = o.slideMode === 'zero';
+  // 急斜面の崩壊 (参考): 対象のセル 1 つあたりの量
+  const slopeV = slopeUsed(o) ? (src.total / src.cells.length) * o.slopeRatio * o.slopeDepth * o.slopeOut : 0;
+  let VslopeSum = 0;
   if (!ctx.shMain) { ctx.shMain = new Int32Array(n); ctx.shBr = new Int32Array(n); }
   const gen = nextGen(ctx), main = ctx.shMain, brOf = ctx.shBr;
   // 本川
@@ -1318,6 +1324,7 @@ export function sourceShares(ctx, src, out, opt = {}) {
       if (demBd) { const c = ctx.bdCache[i]; w = c > 0 ? c : src.bdMean; }
       vol[k] = w * o.bedDepth * seg[k];
     } else if ((t === 2 || t === 3) && zeroOn) vol[k] = o.zeroWidth * o.zeroDepth * seg[k];
+    else if (slopeV > 0 && slopeCell(src, k, o)) { vol[k] = slopeV; VslopeSum += slopeV; }
   }
   const nb = mouths.length;
   const bV = new Float64Array(nb), bBed = new Float64Array(nb);
@@ -1359,7 +1366,7 @@ export function sourceShares(ctx, src, out, opt = {}) {
     } else { rest += bV[b]; restN++; }
   }
   branches.sort((a, b) => b.V - a.V);
-  return { total, Vbed, Vzero, zeroOn, vol, branch, branches, rest, restShare: total > 0 ? rest / total : 0, restN };
+  return { total, Vbed, Vzero, Vslope: VslopeSum, zeroOn, vol, branch, branches, rest, restShare: total > 0 ? rest / total : 0, restN };
 }
 
 /** 0次谷の候補を探す条件 (zeroCandidates) */
@@ -1671,6 +1678,14 @@ export const OUTFLOW_DEFAULTS = {
   zeroArea: 1000,   // 0次谷の谷筋とみなす集水面積 (m2)。zeroMode 'all' / 'branch' のときだけ使う
   slideMode: 'zero',// 'zero' = 0次谷の式(4) / 'survey' = 調査値 / 'none'
   slideSurvey: 0,   // 調査で推定した崩壊土砂量 (m3)
+  // 急斜面の崩壊 (参考): V = 対象の面積 × 新規崩壊面積比 × 平均崩壊深 × 河道流出率 を V_dy12 に足す
+  // (指針 p.17 (1-1)「発生位置、面積、崩壊深を推定」、中部地整 砂防施設設計要領 第4編 4-1 の豪雨型小規模崩壊の式)。
+  // 値はどれも仮。新規崩壊面積比は既往の豪雨の崩壊地の判読、崩壊深は現地調査で決める
+  slopeOn: false,
+  slopeTarget: 'steepWet', // 'steep' = 30° 以上 / 'steepWet' = 30° 以上 + 水が集まる急斜面 / 'all' = 山腹全体 (渓流以外)
+  slopeRatio: 0.02, // 新規崩壊面積比 (0〜1)
+  slopeDepth: 1.0,  // 平均崩壊深 (m)。山梨県 土木工事設計マニュアル 砂防編 p.3-63「1〜2 m を標準」(山腹工の効果量の文脈)
+  slopeOut: 1.0,    // 河道流出率 (0〜1)。崩れた土砂のうち渓流まで出る割合
   baseMin: false,   // 計画基準点として 1,000 m3 の下限を使う (堰堤地点=補助基準点では使わない)
   voids: 0.4,       // 空隙率 K_v (0.4 程度)
   phi: 35,          // 内部摩擦角 φ (一般に 35°)
@@ -1689,6 +1704,12 @@ export function validateOutflow(o) {
   if (!fin('bedDepth') || o.bedDepth < 0) e.push('D_e は 0 以上');
   if (!fin('zeroWidth') || o.zeroWidth < 0 || !fin('zeroDepth') || o.zeroDepth < 0) e.push('0次谷の B_d・D_e は 0 以上');
   if (!fin('slideSurvey') || o.slideSurvey < 0) e.push('崩壊土砂量は 0 以上');
+  if (slopeUsed(o)) { // 調査値のときは足さないので、隠れた欄の値では止めない
+    if (!Object.hasOwn(SLOPE_BITS, o.slopeTarget)) e.push('急斜面の崩壊の対象がおかしい');
+    if (!fin('slopeRatio') || o.slopeRatio < 0 || o.slopeRatio > 1) e.push('新規崩壊面積比は 0〜100%');
+    if (!fin('slopeDepth') || o.slopeDepth < 0 || o.slopeDepth > 10) e.push('平均崩壊深は 0〜10 m');
+    if (!fin('slopeOut') || o.slopeOut < 0 || o.slopeOut > 1) e.push('河道流出率は 0〜1');
+  }
   if (!fin('voids') || o.voids <= 0 || o.voids >= 1) e.push('空隙率は 0〜1 の間');
   if (!fin('phi') || o.phi <= 10 || o.phi >= 60) e.push('内部摩擦角は 10〜60°');
   if (!fin('sigma') || !fin('rho') || o.sigma <= o.rho || o.rho <= 0) e.push('σ > ρ > 0');
@@ -1710,6 +1731,16 @@ export function outflowCorrection(Akm2) {
   return Math.min(0.5, Math.max(0.1, f));
 }
 
+/** 急斜面の崩壊 (参考) の対象: catchmentSources の steep の印 */
+const SLOPE_BITS = { steep: 1, steepWet: 3, all: 4 };
+/** 急斜面の崩壊を足すか (調査値のときは、調査値を崩壊土砂量の全部とみなして足さない) */
+const slopeUsed = (o) => !!o.slopeOn && o.slideMode !== 'survey';
+/** 出どころの k 番目のセルを急斜面の崩壊に数えるか (0次谷の式で 0次谷に数えたセルは二重に数えない) */
+function slopeCell(src, k, o) {
+  if (!src.steep || !(src.steep[k] & SLOPE_BITS[o.slopeTarget])) return false;
+  return !(o.slideMode === 'zero' && src.kind[k] !== 0);
+}
+
 /** 集水域の解析結果 src と現渓床勾配から流出土砂量を求める */
 export function outflowVolume(src, tanTheta, opt = {}) {
   const o = { ...OUTFLOW_DEFAULTS, ...opt };
@@ -1729,6 +1760,14 @@ export function outflowVolume(src, tanTheta, opt = {}) {
   let Vslide = 0;
   if (o.slideMode === 'zero') Vslide = o.zeroWidth * o.zeroDepth * src.L12;
   else if (o.slideMode === 'survey') Vslide = o.slideSurvey;
+  // 急斜面の崩壊 (参考)
+  let slopeArea = 0, Vslope = 0;
+  if (slopeUsed(o)) {
+    const a1 = src.total / src.cells.length;
+    for (let k = 0; k < src.cells.length; k++) if (slopeCell(src, k, o)) slopeArea += a1;
+    Vslope = slopeArea * o.slopeRatio * o.slopeDepth * o.slopeOut;
+    Vslide += Vslope;
+  }
   const Vmovable = Vbed + Vslide;
   const A = src.total / 1e6;
   const Cd = debrisConcentration(tanTheta, o);
@@ -1737,7 +1776,8 @@ export function outflowVolume(src, tanTheta, opt = {}) {
   const Vraw = Math.min(Vmovable, Vcarry);
   const V = o.baseMin ? Math.max(1000, Vraw) : Vraw;
   return {
-    V, Vraw, minApplied: V > Vraw, Vmovable, Vbed, Vslide, L11, L12: src.L12, Bd,
+    V, Vraw, minApplied: V > Vraw, Vmovable, Vbed, Vslide, Vslope, slopeArea, slopeIgnored: !!o.slopeOn && !slopeUsed(o),
+    L11, L12: src.L12, Bd,
     bdFallback: o.bdMode === 'dem' && !(src.bdOkLen > 0),
     Vcarry, Cd, fr, A, limitedBy: Vmovable <= Vcarry ? 'movable' : 'carry', o, truncated: src.truncated,
   };

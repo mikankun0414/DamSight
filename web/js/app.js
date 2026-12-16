@@ -369,6 +369,8 @@ function outParams() {
     rain24: +$('oRain').value, bdMode: $('oBdMode').value, bedWidth: +$('oBd').value, bedDepth: +$('oDe').value,
     slideMode: $('oSlMode').value, zeroWidth: +$('oZb').value, zeroDepth: +$('oZd').value,
     slideSurvey: +$('oSv').value, baseMin: $('oMin').checked,
+    slopeOn: $('oSlope').checked, slopeTarget: $('oSlT').value, slopeRatio: +$('oSlR').value / 100,
+    slopeDepth: +$('oSlD').value, slopeOut: +$('oSlO').value,
     voids: +$('oKv').value, phi: +$('oPhi').value, sigma: +$('oSig').value, rho: +$('oRho').value, cStar: +$('oCs').value,
   };
 }
@@ -599,21 +601,22 @@ function updateFill(d) {
 
 // ------------------------------------------------------------------ 土砂の出どころ
 // 流出土砂量の計算に使う出どころ (地図の色と表の色見本)。other = 集水域のそのほか (うすく)
-const SRC_COLORS = { other: [255, 255, 255], bed: [214, 96, 26], zero: [142, 68, 173], head: [186, 140, 214], added: [255, 196, 0], cand: [255, 226, 90] };
-const SRC_ALPHA = { other: 50, bed: 235, zero: 225, head: 200, added: 240, cand: 235 };
+const SRC_COLORS = { other: [255, 255, 255], bed: [214, 96, 26], zero: [142, 68, 173], head: [186, 140, 214], added: [255, 196, 0], cand: [255, 226, 90], slope: [240, 150, 110] };
+const SRC_ALPHA = { other: 50, bed: 235, zero: 225, head: 200, added: 240, cand: 235, slope: 140 };
 let srcLines = null, srcLinesKey = '', srcLabels = [];
 
 /** 出どころを場所ごと・谷ごとに分けた結果 (位置・渓流の基準・幅と深さが同じなら使い回す。雨には関係しない) */
 function getShares(d) {
   if (!d || !d.result || !d.out || d.out.error) return null;
   const src = getSources(d), o = d.out.o;
-  const key = d.srcKey + '|' + [o.bdMode, o.bedWidth, o.bedDepth, o.zeroWidth, o.zeroDepth, o.slideMode].join(':');
+  const key = d.srcKey + '|' + [o.bdMode, o.bedWidth, o.bedDepth, o.zeroWidth, o.zeroDepth, o.slideMode,
+    o.slopeOn, o.slopeTarget, o.slopeRatio, o.slopeDepth, o.slopeOut].join(':');
   if (d.shKey !== key) { d.shares = sourceShares(S.ctx, src, d.out); d.shKey = key; }
   return d.shares;
 }
 
 /** 重ね表示の色を塗る。mode: 'calc' = 計算に使う出どころ / 'terrain' = 地形の色分け */
-function paintSources(src, mode, zeroOn, cands = null) {
+function paintSources(src, mode, zeroOn, cands = null, sh = null) {
   const { W, H } = S.ctx;
   const data = srcTex.image.data;
   data.fill(0);
@@ -641,9 +644,12 @@ function paintSources(src, mode, zeroOn, cands = null) {
   } else {
     // 足した 0次谷 (もとの出どころでは数えていなかったセル) は黄色
     const base = src.base;
+    // 急斜面の崩壊 (参考) に数えた斜面のセル (渓床・0次谷以外で量があるセル) はうすい赤茶
+    const vol = sh ? sh.vol : null;
     const cat = (k) => {
       const t = src.kind[k];
       if (t === 1) return 'bed';
+      if (vol && vol[k] > 0 && !(zeroOn && t)) return 'slope';
       if (!zeroOn || !t) return 'other';
       if (t === 2 && base && base.kind[k] === 0) return 'added';
       return t === 2 ? 'zero' : 'head';
@@ -712,11 +718,11 @@ function updateSources() {
   srcLines.visible = on && mode === 'calc';
   if (!on) return;
   const showCands = mode === 'calc' && zeroOn;
-  const key = d.srcKey + ':' + mode + ':' + zeroOn;
+  const key = d.srcKey + ':' + mode + ':' + zeroOn + ':' + (sh ? d.shKey : '');
   if (key !== srcKey) {
     srcKey = key;
     const cands = showCands ? getCands(d).map((c) => ({ cells: c.cells, on: candOn(c) })) : null;
-    paintSources(src, mode, zeroOn, cands);
+    paintSources(src, mode, zeroOn, cands, mode === 'calc' ? sh : null);
   }
   renderZeroBox(d, showCands);
   $('srcTable').innerHTML = (mode === 'calc' ? sourceRows(d, src, sh) : terrainRows(src)).map(row).join('');
@@ -745,6 +751,15 @@ function renderZeroBox(d, show) {
   $('zcDraw').textContent = drawing ? '線を終える' : '線を引く';
 }
 
+/** 急斜面の崩壊 (参考) の式と量 */
+const SLOPE_TARGETS = { steep: '30°以上の急斜面', steepWet: '30°以上 + 水が集まる急斜面', all: '山腹全体' };
+function slopeText(o) {
+  const oo = o.o;
+  if (o.slopeIgnored) return '調査値のときは足しません';
+  return `${SLOPE_TARGETS[oo.slopeTarget] || ''} ${fmt(o.slopeArea / 1e4, 2)} ha × 崩壊面積比 ${fmt(oo.slopeRatio * 100, 1)}%`
+    + ` × 深さ ${fmt(oo.slopeDepth, 1)} m × 流出率 ${fmt(oo.slopeOut, 2)}<br>= ${fmtV(o.Vslope)}`;
+}
+
 /** 表: 計算に使う出どころ (どこから・どれだけ) */
 function sourceRows(d, src, sh) {
   const o = d.out;
@@ -755,8 +770,9 @@ function sourceRows(d, src, sh) {
     ['<b>上流で動ける土砂 (出どころの合計)</b>', `<b>${fmtV(o.Vmovable)}</b>`],
     [chip('bed') + '谷底がけずられる (渓床)', `${fmt(o.L11)} m × 幅 ${fmt(o.Bd, 1)} m × 深さ ${fmt(oo.bedDepth, 1)} m<br>= ${fmtV(o.Vbed)}`],
     [chip('zero') + '谷のいちばん奥が崩れる (0次谷)',
-      oo.slideMode === 'zero' ? `${fmt(o.L12)} m × 幅 ${fmt(oo.zeroWidth, 1)} m × 深さ ${fmt(oo.zeroDepth, 1)} m<br>= ${fmtV(o.Vslide)}`
+      oo.slideMode === 'zero' ? `${fmt(o.L12)} m × 幅 ${fmt(oo.zeroWidth, 1)} m × 深さ ${fmt(oo.zeroDepth, 1)} m<br>= ${fmtV(o.Vslide - o.Vslope)}`
         : oo.slideMode === 'survey' ? `調査値 ${fmtV(o.Vslide)}<br>(場所が分からないので地図には出しません)` : '入れない'],
+    ...(oo.slopeOn ? [[chip('slope') + '急斜面が崩れる (参考)', slopeText(o)]] : []),
     ...(oo.slideMode === 'zero' && src.L12added > 0 ? [[chip('added') + '　うち 足した 0次谷 (候補・引いた線)', `${fmt(src.L12added)} m`]] : []),
     [`大雨 ${fmt(oo.rain24)} mm で水が運べる土砂`, fmtV(o.Vcarry)],
     ['<b>→ 堰堤の地点に来る量 (小さいほう)</b>', `<b>${fmtV(o.V)}</b>`],
@@ -840,7 +856,7 @@ function setupParticles(d, phase) {
       for (const i of x.result.axisCells || []) mask[i] = g;
     }
   }
-  // 出どころ: 土石流は渓床と 0次谷、ふだんの土砂は渓床から。量の多い所ほど多く出す
+  // 出どころ: 土石流は渓床と 0次谷 (急斜面の崩壊を足すときはその斜面も)、ふだんの土砂は渓床から。量の多い所ほど多く出す
   const cells = [], cum = [];
   let s = 0;
   for (let k = src.nRoot; k < src.cells.length; k++) {
@@ -1243,7 +1259,9 @@ function renderPanel() {
         ['　渓床 V<sub>dy11</sub> = B<sub>d</sub>×D<sub>e</sub>×L<sub>dy11</sub>', `${fmt(o.Bd, 1)}×${fmt(oo.bedDepth, 1)}×${fmt(o.L11)} m = ${fmtV(o.Vbed)}`],
         ['　　L<sub>dy11</sub> (堰堤〜1次谷の最上流端、支流を含む)', `${fmt(o.L11)} m (最上流端 ${fmt(src.heads)} 箇所)`],
         ['　　B<sub>d</sub>', bdRow],
-        ['　0次谷 V<sub>dy12</sub>', oo.slideMode === 'zero' ? `${fmt(oo.zeroWidth, 1)}×${fmt(oo.zeroDepth, 1)}×${fmt(o.L12)} m = ${fmtV(o.Vslide)}` : oo.slideMode === 'survey' ? '調査値 ' + fmtV(o.Vslide) : '入れない'],
+        ['　崩壊可能土砂量 V<sub>dy12</sub>', fmtV(o.Vslide)],
+        ['　　0次谷', oo.slideMode === 'zero' ? `${fmt(oo.zeroWidth, 1)}×${fmt(oo.zeroDepth, 1)}×${fmt(o.L12)} m = ${fmtV(o.Vslide - o.Vslope)}` : oo.slideMode === 'survey' ? '調査値 ' + fmtV(o.Vslide) : '入れない'],
+        ...(oo.slopeOn ? [['　　急斜面の崩壊 (参考)', slopeText(o)]] : []),
         ['　　L<sub>dy12</sub> の内訳', `0次谷の谷筋 ${fmt(src.L12valley - (src.L12added || 0))} m + 最上端〜分水嶺 ${fmt(src.L12head)} m (${fmt(src.zeroHeads)} 本)` + (src.L12added > 0 ? ` + 足した 0次谷 ${fmt(src.L12added)} m` : '')],
         ['運搬可能土砂量 V<sub>dy2</sub>', fmtV(o.Vcarry)],
         ['　流域面積 A', fmt(o.A, 3) + ' km²'],
@@ -1308,6 +1326,9 @@ function setForm(p, o) {
   $('oRain').value = o.rain24; $('oRainR').value = o.rain24; $('oBd').value = o.bedWidth; $('oDe').value = o.bedDepth;
   $('oBdMode').value = o.bdMode; $('oSlMode').value = o.slideMode; $('oZb').value = o.zeroWidth; $('oZd').value = o.zeroDepth;
   $('oSv').value = o.slideSurvey; $('oMin').checked = o.baseMin;
+  { const sd = OUTFLOW_DEFAULTS; // 前の版で作った堰堤には無い値
+    $('oSlope').checked = o.slopeOn ?? sd.slopeOn; $('oSlT').value = o.slopeTarget ?? sd.slopeTarget;
+    $('oSlR').value = +((o.slopeRatio ?? sd.slopeRatio) * 100).toFixed(4); $('oSlD').value = o.slopeDepth ?? sd.slopeDepth; $('oSlO').value = o.slopeOut ?? sd.slopeOut; }
   $('oKv').value = o.voids; $('oPhi').value = o.phi; $('oSig').value = o.sigma; $('oRho').value = o.rho; $('oCs').value = o.cStar;
   syncOutForm();
 }
@@ -1340,7 +1361,7 @@ function exportCSV() {
   const rows = [['id', 'kept', 'type', 'look', 'removal', 'perm_height_m', 'notch_width_m', 'notch_depth_m', 'east_m', 'north_m', 'bed_z', 'H', 'ratio', 'normal_ratio', 'i0', 'idep', 'inorm', 'section',
     'Vtrap_m3', 'capture_m3', 'deposit_m3', 'Vnormal_m3', 'Vdam_m3', 'efficiency', 'length_m', 'area_m2', 'crest_len_m', 'dam_len_m', 'catchment_km2', 'channel_thr_km2',
     'truncated', 'open', 'edge', 'not_closed',
-    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'L12_added_m', 'Bd_m', 'bd_mode', 'plan', 'Vinflow_m3', 'Vupstream_captured_m3', 'Vcaptured_m3', 'Vpass_m3']];
+    'Vout_m3', 'Vmovable_m3', 'Vcarry_m3', 'L11_m', 'L12_m', 'L12_added_m', 'slope_on', 'slope_target', 'slope_ratio', 'slope_depth_m', 'slope_out', 'slope_area_m2', 'Vslope_m3', 'Bd_m', 'bd_mode', 'plan', 'Vinflow_m3', 'Vupstream_captured_m3', 'Vcaptured_m3', 'Vpass_m3']];
   for (const d of S.dams) {
     if (!d.result) continue;
     const r = d.result, o = d.out, [x, y] = toXY(d.idx), ok = !o.error, f = d.flow || {};
@@ -1351,6 +1372,7 @@ function exportCSV() {
       r.length.toFixed(0), r.Atrap.toFixed(0), r.crestLength.toFixed(1), r.damLength.toFixed(1), (r.catchment / 1e6).toFixed(4), (S.ctx.chThreshold / 1e6).toFixed(4),
       r.truncated ? 1 : 0, r.open ? 1 : 0, r.edge ? 1 : 0, r.notClosed ? 1 : 0,
       ok ? o.V.toFixed(0) : '', ok ? o.Vmovable.toFixed(0) : '', ok ? o.Vcarry.toFixed(0) : '', ok ? o.L11.toFixed(0) : '', ok ? o.L12.toFixed(0) : '', ok ? (getSources(d).L12added || 0).toFixed(0) : '',
+      ...(() => { const u = ok && o.o.slopeOn && !o.slopeIgnored; return [u ? 1 : 0, u ? o.o.slopeTarget : '', u ? o.o.slopeRatio : '', u ? o.o.slopeDepth : '', u ? o.o.slopeOut : '']; })(), ok ? o.slopeArea.toFixed(0) : '', ok ? o.Vslope.toFixed(0) : '',
       ok ? o.Bd.toFixed(2) : '', d.outParams.bdMode, S.series ? 1 : 0,
       ok ? f.inflow.toFixed(0) : '', ok ? f.upCaptured.toFixed(0) : '', ok ? f.captured.toFixed(0) : '', ok ? f.passed.toFixed(0) : '']);
   }
@@ -1598,7 +1620,7 @@ canvas.addEventListener('pointermove', (e) => {
 
 let pending = false;
 const DAM_IDS = ['pH', 'pRatio', 'pNorm', 'pPerm', 'pWin', 'pB', 'pUp', 'pDn', 'pNw', 'pNd'];
-const OUT_IDS = ['oRain', 'oBd', 'oDe', 'oZb', 'oZd', 'oSv', 'oKv', 'oPhi', 'oSig', 'oRho', 'oCs'];
+const OUT_IDS = ['oRain', 'oBd', 'oDe', 'oZb', 'oZd', 'oSv', 'oSlR', 'oSlD', 'oSlO', 'oKv', 'oPhi', 'oSig', 'oRho', 'oCs'];
 function onParam(damChanged) {
   if (damChanged && (S.scan || S.scanning)) {
     invalidateScan();
@@ -1627,7 +1649,7 @@ $('planOn').addEventListener('change', () => {
   invalidateScan();
   renderPanel();
 });
-for (const id of ['oBdMode', 'oSlMode', 'oMin']) $(id).addEventListener('change', () => { syncOutForm(); onParam(false); });
+for (const id of ['oBdMode', 'oSlMode', 'oMin', 'oSlope', 'oSlT']) $(id).addEventListener('change', () => { syncOutForm(); onParam(false); });
 // 大雨の量: スライダーと数字の欄は同じ値
 $('oRainR').addEventListener('input', () => { $('oRain').value = $('oRainR').value; onParam(false); });
 // 数字の欄が空・正しくないあいだは、スライダーを動かさない (空だとスライダーが真ん中に飛ぶ)
@@ -1636,6 +1658,10 @@ $('pEvery').addEventListener('input', () => checkForm());
 function syncOutForm() {
   $('oBdRow').style.display = $('oBdMode').value === 'manual' ? '' : 'none';
   document.querySelectorAll('[data-sl]').forEach((el) => { el.style.display = el.dataset.sl === $('oSlMode').value ? '' : 'none'; });
+  // 急斜面の崩壊 (参考): 調査値のときは足さない (調査値が崩壊土砂量の全部)
+  const survey = $('oSlMode').value === 'survey';
+  $('oSlopeRow').style.display = survey ? 'none' : '';
+  document.querySelectorAll('[data-slope]').forEach((el) => { el.style.display = !survey && $('oSlope').checked ? '' : 'none'; });
 }
 syncOutForm();
 let progPending = false;
